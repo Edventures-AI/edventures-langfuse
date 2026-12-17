@@ -88,6 +88,8 @@ services:
       REDIS_TLS_KEY: ${REDIS_TLS_KEY:-/certs/redis.key}
       EMAIL_FROM_ADDRESS: ${EMAIL_FROM_ADDRESS:-}
       SMTP_CONNECTION_URL: ${SMTP_CONNECTION_URL:-}
+      # v4 migration: let step 5 drop the temporary pid/tid sorting tables (backfill finished 2026-12-17).
+      LANGFUSE_BACKGROUND_MIGRATION_V4_DROP_PID_TID_SORTING_TABLES: ${LANGFUSE_BACKGROUND_MIGRATION_V4_DROP_PID_TID_SORTING_TABLES:-true}
 
   langfuse-web:
     image: docker.io/langfuse/langfuse:${LANGFUSE_IMAGE_TAG:-4.99.0}
