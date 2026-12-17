@@ -23,10 +23,11 @@ services:
       langfuse-redis:
         condition: service_healthy
     healthcheck:
+      # The app binds to the container's hostname, not 127.0.0.1; v4 images have no `hostname` command.
       test:
         [
           "CMD-SHELL",
-          "ip=$$(hostname -i | awk '{print $$1}'); wget -q --spider http://$$ip:3030/api/health",
+          "wget -q --spider http://$$HOSTNAME:3030/api/health",
         ]
       interval: 10s
       timeout: 5s
@@ -97,7 +98,7 @@ services:
       test:
         [
           "CMD-SHELL",
-          "ip=$$(hostname -i | awk '{print $$1}'); wget -q --spider http://$$ip:3000/api/public/health?failIfDatabaseUnavailable=true && wget -q --spider http://$$ip:3000/api/public/ready",
+          "wget -q --spider \"http://$$HOSTNAME:3000/api/public/health?failIfDatabaseUnavailable=true\" && wget -q --spider http://$$HOSTNAME:3000/api/public/ready",
         ]
       interval: 10s
       timeout: 5s
