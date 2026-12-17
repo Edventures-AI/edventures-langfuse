@@ -1,7 +1,12 @@
 import React, { useCallback, useState } from "react";
-import { AlertCircle, ChevronLeft, ChevronRight, Loader2 } from "lucide-react";
+import {
+  AlertCircle,
+  ChevronLeft,
+  ChevronRight,
+  Loader2,
+} from "@langfuse/icons";
 import { type DashboardWidgetChartType } from "@langfuse/shared/src/db";
-import { type DataPoint } from "@/src/features/widgets/chart-library/chart-props";
+import type { DataPoint } from "@/src/features/widgets/chart-library/chart-props";
 import { Button } from "@/src/components/ui/button";
 import {
   type AggregationFn,
@@ -9,7 +14,7 @@ import {
   type DimensionKey,
   type MetricKey,
 } from "../types";
-import { describeConfig } from "../vocab";
+import { describeConfig, getMetric } from "../vocab";
 import { ChartCanvas } from "./ChartCanvas";
 import {
   AggregationSelect,
@@ -23,8 +28,6 @@ import {
  * chart canvas with the visualization config docked in a collapsible right-hand
  * panel. View-only — `data` and the loading/error state are supplied by the
  * caller (the server query in production, the mock aggregator in Storybook).
- * Optional `granularitySlot` lets a caller add a granularity control without
- * forking the layout.
  */
 export const ChartViewPanel = React.memo(function ChartViewPanel({
   config,
@@ -32,8 +35,6 @@ export const ChartViewPanel = React.memo(function ChartViewPanel({
   data,
   isLoading = false,
   error = null,
-  emptyMessage,
-  granularitySlot,
   chartActions,
 }: {
   config: ChartViewConfig;
@@ -41,12 +42,11 @@ export const ChartViewPanel = React.memo(function ChartViewPanel({
   data: DataPoint[];
   isLoading?: boolean;
   error?: string | null;
-  emptyMessage?: string;
-  granularitySlot?: React.ReactNode;
   /** Right-aligned actions next to the chart subtitle (e.g. "Add to dashboard"). */
   chartActions?: React.ReactNode;
 }) {
   const [open, setOpen] = useState(true);
+  const metric = getMetric(config.metric);
 
   const onMetric = useCallback(
     (metric: MetricKey) => onConfigChange({ metric }),
@@ -66,30 +66,41 @@ export const ChartViewPanel = React.memo(function ChartViewPanel({
   );
 
   return (
-    <div className="flex min-h-0 flex-1">
-      {/* Canvas */}
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-1 p-3">
+    <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+      {/* Canvas — floored on mobile so a tall stacked config panel can't shrink
+          the chart to 0 on short viewports (flex-basis:0 gets none of a negative
+          deficit); desktop keeps min-h-0 for the side-by-side row. */}
+      <div className="flex min-h-64 min-w-0 flex-1 flex-col gap-1 p-3 md:min-h-0">
         <div className="flex items-center justify-between gap-2">
-          <div className="text-foreground text-sm font-bold">
+          <div
+            className="text-foreground min-w-0 truncate text-sm font-bold"
+            title={describeConfig(config)}
+          >
             {describeConfig(config)}
           </div>
           {chartActions}
         </div>
         <div className="min-h-0 flex-1">
-          {error ? (
+          {error && (
             <div className="text-muted-foreground flex h-full flex-col items-center justify-center gap-2 p-8 text-center">
-              <AlertCircle className="h-10 w-10 opacity-40" />
+              <AlertCircle __rawClassName="h-10 w-10 opacity-40" />
               <p className="max-w-md text-sm">{error}</p>
             </div>
-          ) : isLoading ? (
+          )}
+          {!error && isLoading && (
             <div className="text-muted-foreground flex h-full items-center justify-center">
-              <Loader2 className="h-6 w-6 animate-spin" />
+              <Loader2 size="lg" __rawClassName="animate-spin" />
             </div>
-          ) : (
+          )}
+          {!error && !isLoading && (
             <ChartCanvas
               data={data}
-              config={config}
-              emptyMessage={emptyMessage}
+              chartType={config.chartType}
+              breakdown={config.breakdown}
+              aggregation={config.aggregation}
+              metricLabel={metric.label}
+              metricUnit={metric.unit}
+              emptyMessage="No events match the current filters."
             />
           )}
         </div>
@@ -97,7 +108,7 @@ export const ChartViewPanel = React.memo(function ChartViewPanel({
 
       {/* Config panel */}
       {open ? (
-        <div className="flex w-72 shrink-0 flex-col gap-3 overflow-y-auto border-l p-3">
+        <div className="flex w-full flex-col gap-3 overflow-y-auto border-t p-3 md:w-72 md:shrink-0 md:border-t-0 md:border-l">
           <div className="flex items-center justify-between">
             <span className="text-sm font-bold">Visualize</span>
             <Button
@@ -106,14 +117,14 @@ export const ChartViewPanel = React.memo(function ChartViewPanel({
               aria-label="Collapse panel"
               onClick={() => setOpen(false)}
             >
-              <ChevronRight className="h-4 w-4" />
+              <ChevronRight size="sm" color="default" />
             </Button>
           </div>
           <PanelField label="Chart type">
             <ChartTypePicker
               value={config.chartType}
               onChange={onChartType}
-              showLabels
+              layout="full"
             />
           </PanelField>
           <PanelField label="Metric">
@@ -129,19 +140,16 @@ export const ChartViewPanel = React.memo(function ChartViewPanel({
           <PanelField label="Breakdown">
             <BreakdownSelect value={config.breakdown} onChange={onBreakdown} />
           </PanelField>
-          {granularitySlot ? (
-            <PanelField label="Granularity">{granularitySlot}</PanelField>
-          ) : null}
         </div>
       ) : (
-        <div className="flex shrink-0 flex-col items-center border-l p-1.5">
+        <div className="flex flex-col items-center border-t p-1.5 md:shrink-0 md:border-t-0 md:border-l">
           <Button
             variant="ghost"
             size="icon-xs"
             aria-label="Expand panel"
             onClick={() => setOpen(true)}
           >
-            <ChevronLeft className="h-4 w-4" />
+            <ChevronLeft size="sm" color="default" />
           </Button>
         </div>
       )}

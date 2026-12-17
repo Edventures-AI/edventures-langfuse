@@ -19,7 +19,7 @@ export const defaultSettingsBothThemes: CreateThemeOptions["settings"] = {
 };
 
 export const bothThemeStyles: CreateThemeOptions["styles"] = [
-  { tag: t.invalid, color: "hsl(var(--dark-red))" },
+  { tag: t.invalid, color: "var(--dark-red)" },
   {
     tag: [
       t.name,
@@ -33,7 +33,7 @@ export const bothThemeStyles: CreateThemeOptions["styles"] = [
     ],
     color: "hsl(var(--primary-accent))",
   },
-  { tag: t.strong, fontWeight: "bold" },
+  { tag: t.strong, fontWeight: "var(--font-weight-bold)" },
   { tag: t.emphasis, fontStyle: "italic" },
   { tag: t.link, textDecoration: "underline" },
 ];

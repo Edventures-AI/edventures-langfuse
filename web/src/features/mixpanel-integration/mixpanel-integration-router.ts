@@ -1,7 +1,17 @@
 import { z } from "zod";
 
 import { auditLog } from "@/src/features/audit-logs/auditLog";
-import { assertExportSourceAllowed } from "@/src/features/analytics-integrations/server/assertExportSourceAllowed";
+import { getAuditRequestContext } from "@/src/features/audit-logs/server/getAuditRequestContext";
+import {
+  assertPersistedExportSourceAllowed,
+  resolveExportSource,
+} from "@/src/features/analytics-integrations/server/exportSource";
+import { isPrismaRecordNotFoundError } from "@langfuse/shared/src/server";
+import { getDisplayCredential } from "@/src/features/analytics-integrations/server/displayCredential";
+import {
+  MIXPANEL_INTEGRATION_AUDIT_SELECT,
+  toMixpanelIntegrationAuditSnapshot,
+} from "@/src/features/analytics-integrations/server/auditSnapshot";
 import { throwIfNoProjectAccess } from "@/src/features/rbac/utils/checkProjectAccess";
 import {
   createTRPCRouter,
@@ -13,9 +23,8 @@ import { TRPCError } from "@trpc/server";
 import { env } from "@/src/env.mjs";
 import {
   AnalyticsIntegrationExportSource,
-  areLegacyWritesActive,
-  InvalidRequestError,
-  validateExportSource,
+  LangfuseNotFoundError,
+  LEGACY_ANALYTICS_EXPORTER_CUTOFF,
 } from "@langfuse/shared";
 
 export const mixpanelIntegrationRouter = createTRPCRouter({
@@ -27,10 +36,7 @@ export const mixpanelIntegrationRouter = createTRPCRouter({
         projectId: input.projectId,
         scope: "integrations:CRUD",
       });
-      // Data capability for legacy sources (see export-source-policy.ts).
-      const legacyWritesActive = areLegacyWritesActive(
-        env.LANGFUSE_MIGRATION_V4_WRITE_MODE,
-      );
+      const writeMode = env.LANGFUSE_MIGRATION_V4_WRITE_MODE;
       try {
         const dbConfig = await ctx.prisma.mixpanelIntegration.findFirst({
           where: {
@@ -39,19 +45,22 @@ export const mixpanelIntegrationRouter = createTRPCRouter({
         });
 
         if (!dbConfig) {
-          return { config: null, legacyWritesActive };
+          return { config: null, writeMode };
         }
 
         const { encryptedMixpanelProjectToken, exportSource, ...config } =
           dbConfig;
 
+        // Write-only credential: never return the plaintext token (write-only credential).
         return {
           config: {
             ...config,
             exportSource,
-            mixpanelProjectToken: decrypt(encryptedMixpanelProjectToken),
+            mixpanelProjectTokenDisplay: getDisplayCredential(
+              decrypt(encryptedMixpanelProjectToken),
+            ),
           },
-          legacyWritesActive,
+          writeMode,
         };
       } catch (e) {
         console.error("mixpanel integration get", e);
@@ -91,54 +100,36 @@ export const mixpanelIntegrationRouter = createTRPCRouter({
         }
       }
 
-      // EVENTS is always accepted by this router, hence enrichedAvailable:
-      // true. An omitted source preserves the persisted row; on CREATE it
-      // falls back to a default that is validated like an explicit choice
-      // (LFE-9688 / LFE-10148). See export-source-policy.ts.
-      const legacyWritesActive = areLegacyWritesActive(
-        env.LANGFUSE_MIGRATION_V4_WRITE_MODE,
-      );
       const existingIntegration =
         await ctx.prisma.mixpanelIntegration.findUnique({
           where: { projectId: input.projectId },
-          select: { exportSource: true, createdAt: true },
+          select: {
+            ...MIXPANEL_INTEGRATION_AUDIT_SELECT,
+            createdAt: true,
+            encryptedMixpanelProjectToken: true,
+          },
         });
-      const createDefaultExportSource = legacyWritesActive
-        ? AnalyticsIntegrationExportSource.TRACES_OBSERVATIONS
-        : AnalyticsIntegrationExportSource.EVENTS;
-      const nextExportSource =
-        input.exportSource ??
-        (existingIntegration ? undefined : createDefaultExportSource);
-      // The Cloud cutoffs need the project only for explicitly chosen (or
-      // create-defaulted) sources.
-      const projectCreatedAt = nextExportSource
-        ? (
-            await ctx.prisma.project.findUniqueOrThrow({
-              where: { id: input.projectId },
-              select: { createdAt: true },
-            })
-          ).createdAt
-        : undefined;
-      assertExportSourceAllowed({
-        nextExportSource,
-        persistedExportSource: existingIntegration?.exportSource,
-        ctx: {
-          isCloud: Boolean(env.NEXT_PUBLIC_LANGFUSE_CLOUD_REGION),
-          enrichedAvailable: true,
-          legacyWritesActive,
-          projectCreatedAt,
-        },
+
+      // Write-only credential: blank/omitted keeps the persisted encrypted
+      // value (write-only credential).
+      const encryptedMixpanelProjectToken = input.mixpanelProjectToken
+        ? encrypt(input.mixpanelProjectToken)
+        : existingIntegration?.encryptedMixpanelProjectToken;
+      if (!encryptedMixpanelProjectToken) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Mixpanel Project Token is required",
+        });
+      }
+      const createExportSource = await resolveExportSource({
+        db: ctx.prisma,
+        projectId: input.projectId,
+        requestedExportSource: input.exportSource,
+        existingIntegration,
+        exporterCutoff: LEGACY_ANALYTICS_EXPORTER_CUTOFF,
       });
 
-      await auditLog({
-        session: ctx.session,
-        action: "update",
-        resourceType: "mixpanelIntegration",
-        resourceId: input.projectId,
-      });
-      const { mixpanelProjectToken, ...config } = input;
-
-      const encryptedMixpanelProjectToken = encrypt(mixpanelProjectToken);
+      const { mixpanelProjectToken: _mixpanelProjectToken, ...config } = input;
 
       await ctx.prisma.$transaction(async (tx) => {
         const result = await tx.mixpanelIntegration.upsert({
@@ -150,68 +141,84 @@ export const mixpanelIntegrationRouter = createTRPCRouter({
             mixpanelRegion: config.mixpanelRegion,
             encryptedMixpanelProjectToken,
             enabled: config.enabled,
-            exportSource: config.exportSource ?? createDefaultExportSource,
+            exportSource: createExportSource,
           },
           update: {
             encryptedMixpanelProjectToken,
             mixpanelRegion: config.mixpanelRegion,
             enabled: config.enabled,
             // undefined → Prisma omits the column → preserves the persisted
-            // value on partial updates (LFE-10296).
+            // value on partial updates.
             exportSource: config.exportSource,
+            // A re-enabled integration resumes from its old lastSyncAt; the
+            // worker clears the flag once it reaches the live tail. CREATE gets
+            // it from the column default.
+            ...(config.enabled && !existingIntegration?.enabled
+              ? { backfill: true }
+              : {}),
+            // lastError is deliberately left intact so the last fault stays
+            // visible until a successful run clears it.
           },
         });
 
-        // Race backstop (mirrors blob storage's service.ts): a concurrent
-        // delete between the pre-flight read and this upsert can flip the
-        // expected UPDATE into a CREATE carrying the unvalidated legacy
-        // default. Detectable as a createdAt change; re-validate the persisted
-        // row as an explicit choice and roll back on failure.
-        if (
-          input.exportSource === undefined &&
-          existingIntegration &&
-          result.createdAt.getTime() !== existingIntegration.createdAt.getTime()
-        ) {
-          const project = await tx.project.findUniqueOrThrow({
-            where: { id: input.projectId },
-            select: { createdAt: true },
-          });
-          const validation = validateExportSource(result.exportSource, {
-            isCloud: Boolean(env.NEXT_PUBLIC_LANGFUSE_CLOUD_REGION),
-            enrichedAvailable: true,
-            legacyWritesActive,
-            projectCreatedAt: project.createdAt,
-          });
-          if (!validation.ok) throw new InvalidRequestError(validation.message);
-        }
+        assertPersistedExportSourceAllowed({
+          existingIntegration,
+          result,
+          exporterCutoff: LEGACY_ANALYTICS_EXPORTER_CUTOFF,
+        });
+
+        await auditLog(
+          {
+            session: ctx.session,
+            action: "update",
+            resourceType: "mixpanelIntegration",
+            resourceId: input.projectId,
+            before: existingIntegration
+              ? toMixpanelIntegrationAuditSnapshot(existingIntegration)
+              : undefined,
+            after: {
+              ...toMixpanelIntegrationAuditSnapshot(result),
+              request: { projectTokenProvided: !!input.mixpanelProjectToken },
+            },
+            request: getAuditRequestContext(ctx.headers),
+          },
+          tx,
+        );
       });
     }),
   delete: protectedProjectProcedure
     .input(z.object({ projectId: z.string() }))
     .mutation(async ({ input, ctx }) => {
+      throwIfNoProjectAccess({
+        session: ctx.session,
+        projectId: input.projectId,
+        scope: "integrations:CRUD",
+      });
       try {
-        throwIfNoProjectAccess({
-          session: ctx.session,
-          projectId: input.projectId,
-          scope: "integrations:CRUD",
+        await ctx.prisma.$transaction(async (tx) => {
+          const deleted = await tx.mixpanelIntegration.delete({
+            where: {
+              projectId: input.projectId,
+            },
+          });
+          await auditLog(
+            {
+              session: ctx.session,
+              action: "delete",
+              resourceType: "mixpanelIntegration",
+              resourceId: input.projectId,
+              before: toMixpanelIntegrationAuditSnapshot(deleted),
+              request: getAuditRequestContext(ctx.headers),
+            },
+            tx,
+          );
         });
-        await auditLog({
-          session: ctx.session,
-          action: "delete",
-          resourceType: "mixpanelIntegration",
-          resourceId: input.projectId,
-        });
+      } catch (error) {
+        if (isPrismaRecordNotFoundError(error)) {
+          throw new LangfuseNotFoundError("Mixpanel integration not found");
+        }
 
-        await ctx.prisma.mixpanelIntegration.delete({
-          where: {
-            projectId: input.projectId,
-          },
-        });
-      } catch (e) {
-        console.log("mixpanel integration delete", e);
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-        });
+        throw error;
       }
     }),
 });

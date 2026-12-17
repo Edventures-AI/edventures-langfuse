@@ -1,3 +1,5 @@
+// @vitest-environment node
+
 import type { FilterState } from "@langfuse/shared";
 
 import {
@@ -6,13 +8,15 @@ import {
   getAppRootFallbackDecision,
   getAppRootSavedViewComparisonFilters,
   getAppRootSuppressionToPersist,
+  isAppRootDefaultEligible,
   removeAppRootDefaultFilter,
-  shouldQuerySdkVersion,
+  shouldRunAppRootFallbackQuery,
   storedViewOwnsEventsTableState,
   urlOwnsEventsTableState,
 } from "./appRootDefaultFilterPolicy";
 import {
   getSdkVersionCapability,
+  getSdkVersionCapabilityStatus,
   toSdkVersionInfo,
 } from "@/src/features/sdk-version/lib/sdkVersionCapabilities";
 
@@ -28,7 +32,6 @@ const basePolicy = {
   routerReady: true,
   appRootSupported: true,
   sdkCheckedAt: "2026-07-14T12:00:00.000Z",
-  sdkCheckSettled: false,
   preference: null,
   defaultViewSettled: true,
   savedViewOwnsState: false,
@@ -38,21 +41,50 @@ const basePolicy = {
 
 describe("app-root default policy", () => {
   it.each([
-    ["javascript", "5.4.0", true],
-    ["javascript", "5.3.9", false],
-    ["typescript", "5.10.0", true],
-    ["python", "4.7.0", true],
-    ["python", "4.6.9", false],
-    ["python", "4.7.0rc1", false],
-    ["unknown", "99.0.0", false],
-  ])("classifies %s %s", (name, version, expected) => {
-    expect(
-      getSdkVersionCapability(
-        toSdkVersionInfo({ isOtel: true, name, version }),
-        "appRootObservations",
-      ),
-    ).toBe(expected);
-  });
+    ["javascript", "5.4.0", "supported"],
+    ["javascript", "5.3.9", "unsupported"],
+    ["typescript", "5.10.0", "supported"],
+    ["python", "4.7.0", "supported"],
+    ["python", "4.6.9", "unsupported"],
+    ["python", "4.7.0rc1", "supported"],
+    ["python", "4.6.9rc1", "unsupported"],
+    ["javascript", "5.4.0-beta.1", "supported"],
+    ["javascript", "5.3.9-beta.1", "unsupported"],
+    ["custom", "1.0.0", "unknown"],
+  ] as const)(
+    "reports the %s %s capability status as %s",
+    (name, version, expected) => {
+      const sdkVersion = toSdkVersionInfo({ isOtel: true, name, version });
+      expect(
+        getSdkVersionCapabilityStatus(sdkVersion, "appRootObservations"),
+      ).toBe(expected);
+      expect(getSdkVersionCapability(sdkVersion, "appRootObservations")).toBe(
+        expected === "supported",
+      );
+    },
+  );
+
+  it.each([
+    [{}, true],
+    [{ enabled: false }, false],
+    [{ sdkCheckedAt: null }, false],
+    [{ appRootSupported: false }, false],
+    [{ preference: "suppressed" }, false],
+    [{ preference: "auto" }, true],
+  ])(
+    "resolves shared app-root default eligibility %#",
+    (override, eligible) => {
+      expect(
+        isAppRootDefaultEligible({
+          enabled: true,
+          appRootSupported: true,
+          sdkCheckedAt: basePolicy.sdkCheckedAt,
+          preference: null,
+          ...override,
+        }),
+      ).toBe(eligible);
+    },
+  );
 
   it.each([
     [{}, true],
@@ -66,39 +98,6 @@ describe("app-root default policy", () => {
     expect(
       getAppRootDefaultPolicy({ ...basePolicy, ...override }).shouldApplyFilter,
     ).toBe(apply);
-  });
-
-  it("queries the SDK version only when a refresh could matter", () => {
-    const base = {
-      enabled: true,
-      routerReady: true,
-      sdkCheckedAt: null,
-      dismissed: false,
-      now,
-    };
-    expect(shouldQuerySdkVersion(base)).toBe(true);
-    expect(
-      shouldQuerySdkVersion({
-        ...base,
-        sdkCheckedAt: "2026-07-14T12:00:00.000Z",
-      }),
-    ).toBe(false);
-    expect(
-      shouldQuerySdkVersion({
-        ...base,
-        sdkCheckedAt: "2026-05-01T12:00:00.000Z",
-      }),
-    ).toBe(true);
-    expect(shouldQuerySdkVersion({ ...base, dismissed: true })).toBe(false);
-  });
-
-  it("persists the SDK check only after it settles", () => {
-    const stale = { ...basePolicy, sdkCheckedAt: null };
-    expect(getAppRootDefaultPolicy(stale).shouldPersistSdkVersion).toBe(false);
-    expect(
-      getAppRootDefaultPolicy({ ...stale, sdkCheckSettled: true })
-        .shouldPersistSdkVersion,
-    ).toBe(true);
   });
 
   it("URL table-state params own the table on arrival", () => {
@@ -155,6 +154,82 @@ describe("app-root default policy", () => {
       ),
     ).toEqual([levelFilter, APP_ROOT_OBSERVATION_FILTER]);
   });
+
+  describe.each([
+    {
+      name: "neither boolean selected",
+      rootFilters: [
+        APP_ROOT_OBSERVATION_FILTER,
+        { ...APP_ROOT_OBSERVATION_FILTER, value: false },
+      ],
+    },
+    {
+      name: "neither boolean selected in reverse order",
+      rootFilters: [
+        { ...APP_ROOT_OBSERVATION_FILTER, value: false },
+        APP_ROOT_OBSERVATION_FILTER,
+      ],
+    },
+    {
+      name: "duplicate true filters",
+      rootFilters: [APP_ROOT_OBSERVATION_FILTER, APP_ROOT_OBSERVATION_FILTER],
+    },
+    {
+      name: "mixed operators",
+      rootFilters: [
+        APP_ROOT_OBSERVATION_FILTER,
+        { ...APP_ROOT_OBSERVATION_FILTER, operator: "<>" },
+      ],
+    },
+    {
+      name: "false only",
+      rootFilters: [{ ...APP_ROOT_OBSERVATION_FILTER, value: false }],
+    },
+  ] satisfies { name: string; rootFilters: FilterState }[])(
+    "explicit root selection: $name",
+    ({ rootFilters }) => {
+      it("suppresses automatic defaults when replacing the default", () => {
+        expect(
+          getAppRootSuppressionToPersist({
+            origin: "user",
+            wasAutoManaged: true,
+            previousFilters: [levelFilter, APP_ROOT_OBSERVATION_FILTER],
+            nextFilters: [levelFilter, ...rootFilters],
+          }),
+        ).toBe("suppressed");
+      });
+
+      it("preserves the selection during default removal and saved-view comparison", () => {
+        const filters = [levelFilter, ...rootFilters];
+        expect(removeAppRootDefaultFilter(filters)).toEqual(filters);
+        expect(getAppRootSavedViewComparisonFilters(filters, true)).toEqual(
+          filters,
+        );
+      });
+
+      it("does not probe or apply the automatic root fallback", () => {
+        const filters = [levelFilter, ...rootFilters];
+        expect(
+          shouldRunAppRootFallbackQuery({
+            enabled: true,
+            filters,
+            page: 1,
+            rootQuerySucceeded: true,
+            rootQueryIsPlaceholder: false,
+            rootRowCount: 0,
+          }),
+        ).toBe(false);
+        expect(
+          getAppRootFallbackDecision({
+            additionalRowsFound: true,
+            isAutoManaged: true,
+            filters,
+            now,
+          }),
+        ).toMatchObject({ shouldRemoveFilter: false, nextFilters: filters });
+      });
+    },
+  );
 
   it("removes only the root filter and invalidates only a neutral recent probe", () => {
     const now = new Date("2026-07-13T12:00:00Z").getTime();

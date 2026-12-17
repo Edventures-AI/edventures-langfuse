@@ -3,50 +3,66 @@ import pLimit from "p-limit";
 
 import { prisma } from "@langfuse/shared/src/db";
 import {
+  // oxlint-disable-next-line @repo/no-restricted-clickhouse-imports -- existing use of the legacy ClickHouse query layer
   commandClickhouse,
   convertDateToClickhouseDateTime,
   logger,
   parseClickhouseUTCDateTimeFormat,
+  // oxlint-disable-next-line @repo/no-restricted-clickhouse-imports -- existing use of the legacy ClickHouse query layer
   queryClickhouse,
+  // oxlint-disable-next-line @repo/no-restricted-clickhouse-imports -- existing use of the legacy ClickHouse query layer
   queryClickhouseStream,
   recordGauge,
   recordIncrement,
+  traceException,
 } from "@langfuse/shared/src/server";
+import { isEnterpriseLicenseAvailable } from "@langfuse/shared/src/server/ee/licenseCheck";
 import { env } from "../../env";
-import { getRetentionCutoffDate } from "../utils";
-import { PeriodicExclusiveRunner } from "../../utils/PeriodicExclusiveRunner";
+import { getRetentionCutoffDate } from "../utils/utilities";
+import {
+  PeriodicExclusiveRunner,
+  PeriodicExclusiveRunnerLeaseLostError,
+} from "../../utils/PeriodicExclusiveRunner";
 
-// Tables for batch data retention cleaning (ClickHouse only; also no dataset_run_items)
+// Tables for batch data retention cleaning (ClickHouse only; also no dataset_run_items).
+// Topic definitions are reused across runs, so `topics` does not expire by age.
 export const BATCH_DATA_RETENTION_TABLES = [
   "traces",
   "observations",
   "scores",
   "events_full",
   "events_core",
+  "topic_facet_summaries",
+  "topic_assignments",
+  "topic_assignments_by_trace",
 ] as const;
 
 export type BatchDataRetentionTable =
   (typeof BATCH_DATA_RETENTION_TABLES)[number];
 
-const METRIC_PREFIX = "langfuse.batch_data_retention_cleaner";
+const RUNNER_NAME = "batch_data_retention_cleaner";
+const METRIC_PREFIX = `langfuse.${RUNNER_NAME}`;
 
-class BatchDataRetentionCleanerLeaseLostError extends Error {
-  constructor(tableName: BatchDataRetentionTable) {
-    super(`Batch data retention cleaner lost its lease for ${tableName}`);
-    this.name = "BatchDataRetentionCleanerLeaseLostError";
-  }
-}
-
-export const BATCH_DATA_RETENTION_CLEANER_LOCK_PREFIX =
+const BATCH_DATA_RETENTION_CLEANER_LOCK_PREFIX =
   "langfuse:batch-data-retention-cleaner";
 
+/** @internal */
 export const TIMESTAMP_COLUMN_MAP: Record<BatchDataRetentionTable, string> = {
   traces: "timestamp",
   observations: "start_time",
   scores: "timestamp",
   events_full: "start_time",
   events_core: "start_time",
+  topic_facet_summaries: "unit_start_time",
+  topic_assignments: "unit_start_time",
+  topic_assignments_by_trace: "unit_start_time",
 };
+
+// Topic tables store `unit_start_time` as DateTime64(3, 'UTC'); the others are zone-less.
+const cutoffParamType = (timestampColumn: string) =>
+  timestampColumn === "unit_start_time"
+    ? "DateTime64(3, 'UTC')"
+    : "DateTime64(3)";
 
 interface ProjectRetention {
   projectId: string;
@@ -62,6 +78,7 @@ interface ProjectWorkload extends ProjectRetention {
 interface ProjectWorkloadSelection {
   observedWorkloads: ProjectWorkload[];
   selectedWorkloads: ProjectWorkload[];
+  projectCountMeasurementComplete: boolean;
   lagMeasurementComplete: boolean;
 }
 
@@ -75,16 +92,31 @@ interface EnrichmentResult {
   complete: boolean;
 }
 
+function summarizeBacklog(workloads: ProjectWorkload[]) {
+  return {
+    pendingProjects: workloads.length,
+    secondsPastCutoff: workloads.reduce(
+      (maximum, workload) =>
+        workload.secondsPastCutoff === null
+          ? maximum
+          : Math.max(maximum, workload.secondsPastCutoff),
+      0,
+    ),
+  };
+}
+
 /**
  * Hash projectId to a short key for ClickHouse parameter names.
+ * sha256 rather than md5: an OpenSSL FIPS provider refuses md5. The key only
+ * names query parameters within one query, so it is never persisted.
  */
 function toParamKey(projectId: string): string {
-  return createHash("md5").update(projectId).digest("hex").slice(0, 8);
+  return createHash("sha256").update(projectId).digest("hex").slice(0, 8);
 }
 
 /**
  * Build OR conditions for project-specific cutoffs.
- * Used by candidate discovery and delete queries.
+ * Used by batch deletion.
  * Uses hashed projectId keys to prevent index mismatch bugs.
  */
 function buildRetentionConditions(
@@ -109,7 +141,7 @@ function buildRetentionConditions(
   const conditions = projects
     .map((p) => {
       const key = projectToKey.get(p.projectId)!;
-      return `(project_id = {pid_${key}: String} AND ${timestampColumn} < {cutoff_${key}: DateTime64(3)})`;
+      return `(project_id = {pid_${key}: String} AND ${timestampColumn} < {cutoff_${key}: ${cutoffParamType(timestampColumn)}})`;
     })
     .join(" OR ");
 
@@ -127,7 +159,7 @@ function buildRetentionConditions(
  * BatchDataRetentionCleaner handles bulk deletion of ClickHouse data based on
  * project retention settings.
  *
- * Each instance processes one table (traces, observations, scores, events_full, events_core).
+ * Each instance processes one table from BATCH_DATA_RETENTION_TABLES.
  * Multiple workers coordinate via Redis distributed locking to ensure only one
  * worker deletes from a given table at a time.
  *
@@ -142,9 +174,7 @@ function buildRetentionConditions(
 export class BatchDataRetentionCleaner extends PeriodicExclusiveRunner {
   private readonly tableName: BatchDataRetentionTable;
   private readonly candidateQueryHttpTimeoutSeconds: number;
-  private readonly lockExtensionMinIntervalMs: number;
-  private lastLockExtensionAt = 0;
-  private lockExtensionInFlight: Promise<void> | null = null;
+  private runOutcome: "success" | "failed" | "skipped" = "success";
 
   protected get defaultIntervalMs(): number {
     return env.LANGFUSE_BATCH_DATA_RETENTION_CLEANER_INTERVAL_MS;
@@ -165,6 +195,8 @@ export class BatchDataRetentionCleaner extends PeriodicExclusiveRunner {
 
     super({
       name: `BatchDataRetentionCleaner(${tableName})`,
+      metricName: RUNNER_NAME,
+      metricScope: tableName,
       lockKey: `${BATCH_DATA_RETENTION_CLEANER_LOCK_PREFIX}:${tableName}`,
       lockTtlSeconds,
       onUnavailable: "fail",
@@ -173,7 +205,6 @@ export class BatchDataRetentionCleaner extends PeriodicExclusiveRunner {
     this.candidateQueryHttpTimeoutSeconds = Math.ceil(
       candidateQueryTimeoutMs / 1000,
     );
-    this.lockExtensionMinIntervalMs = Math.floor((lockTtlSeconds * 1000) / 3);
   }
 
   /**
@@ -194,91 +225,78 @@ export class BatchDataRetentionCleaner extends PeriodicExclusiveRunner {
   }
 
   /**
-   * Renew the lease when work advances, without issuing one Redis command per
-   * streamed row. A failed renewal means this worker no longer owns the batch.
-   */
-  private async extendLockOnProgress(force = false): Promise<void> {
-    if (
-      !force &&
-      Date.now() - this.lastLockExtensionAt < this.lockExtensionMinIntervalMs
-    ) {
-      return;
-    }
-
-    if (this.lockExtensionInFlight) {
-      return this.lockExtensionInFlight;
-    }
-
-    const extension = (async () => {
-      if (!(await this.lock.extend())) {
-        throw new BatchDataRetentionCleanerLeaseLostError(this.tableName);
-      }
-      this.lastLockExtensionAt = Date.now();
-    })();
-    this.lockExtensionInFlight = extension;
-
-    try {
-      await extension;
-    } finally {
-      if (this.lockExtensionInFlight === extension) {
-        this.lockExtensionInFlight = null;
-      }
-    }
-  }
-
-  /**
    * Process a batch for data retention for this table.
    * Preflight and deletion are both under lock to avoid redundant expensive queries.
    */
   protected async execute(): Promise<void> {
-    const timestampColumn = TIMESTAMP_COLUMN_MAP[this.tableName];
+    this.runOutcome = "success";
+    const startedAt = Date.now();
+    try {
+      await this.executeRetentionBatch();
+    } catch (error) {
+      this.runOutcome = "failed";
+      throw error;
+    } finally {
+      this.logCompletion(Date.now() - startedAt);
+    }
+  }
 
-    // Reset gauges before attempting lock - ensures they don't appear stuck
-    // if another worker holds the lock
-    recordGauge(`${METRIC_PREFIX}.pending_projects`, 0, {
-      table: this.tableName,
-    });
-    recordGauge(`${METRIC_PREFIX}.seconds_past_cutoff`, 0, {
-      table: this.tableName,
-    });
+  protected override markRunFailed(error: unknown): void {
+    this.runOutcome = "failed";
+    super.markRunFailed(error);
+  }
+
+  protected override markRunSkipped(): void {
+    if (this.runOutcome === "success") {
+      this.runOutcome = "skipped";
+    }
+    super.markRunSkipped();
+  }
+
+  private async executeRetentionBatch(): Promise<void> {
+    // Data retention is an enterprise feature. Without a license the setting
+    // cannot be viewed or changed, so stored policies must not be enforced
+    // either: a deployment that loses its license would otherwise keep
+    // deleting data under a policy its operators can no longer reach.
+    if (!isEnterpriseLicenseAvailable()) {
+      return;
+    }
+
+    const timestampColumn = TIMESTAMP_COLUMN_MAP[this.tableName];
+    let observedBacklog: ReturnType<typeof summarizeBacklog> | undefined;
+    let observedLagMeasurementComplete = false;
+    const recordBacklog = (
+      {
+        pendingProjects,
+        secondsPastCutoff,
+      }: ReturnType<typeof summarizeBacklog>,
+      includeLag = true,
+    ) => {
+      recordGauge(`${METRIC_PREFIX}.pending_projects`, pendingProjects, {
+        table: this.tableName,
+      });
+      if (includeLag) {
+        recordGauge(`${METRIC_PREFIX}.seconds_past_cutoff`, secondsPastCutoff, {
+          table: this.tableName,
+        });
+      }
+    };
 
     await this.withLock(
       async () => {
-        // Each acquisition starts a fresh lease, so progress in a prior run
-        // must not throttle the first renewal in this one.
-        this.lastLockExtensionAt = 0;
-
         // Step 1: Get project workloads (streamed CH candidates + PG config)
-        const { observedWorkloads, selectedWorkloads, lagMeasurementComplete } =
-          await this.getProjectWorkloads();
+        const {
+          observedWorkloads,
+          selectedWorkloads,
+          projectCountMeasurementComplete,
+          lagMeasurementComplete,
+        } = await this.getProjectWorkloads();
 
-        recordGauge(
-          `${METRIC_PREFIX}.pending_projects`,
-          observedWorkloads.length,
-          {
-            table: this.tableName,
-          },
-        );
+        const currentBacklog = summarizeBacklog(observedWorkloads);
 
-        // Retention cutoffs come from Postgres and are frozen once per run.
-        // Fold the per-project results here to preserve one maximum across all
-        // bounded ClickHouse queries.
-        const observedMaxSecondsPastCutoff = observedWorkloads.reduce(
-          (maximum, workload) =>
-            workload.secondsPastCutoff === null
-              ? maximum
-              : Math.max(maximum, workload.secondsPastCutoff),
-          0,
-        );
-
-        if (lagMeasurementComplete) {
-          recordGauge(
-            `${METRIC_PREFIX}.seconds_past_cutoff`,
-            observedMaxSecondsPastCutoff,
-            {
-              table: this.tableName,
-            },
-          );
+        if (projectCountMeasurementComplete) {
+          observedBacklog = currentBacklog;
+          observedLagMeasurementComplete = lagMeasurementComplete;
         }
 
         // Step 2: Execute DELETE
@@ -290,7 +308,7 @@ export class BatchDataRetentionCleaner extends PeriodicExclusiveRunner {
                 (workload) => workload.projectId,
               ),
               pendingProjectsSeen: observedWorkloads.length,
-              observedMaxSecondsPastCutoff,
+              observedMaxSecondsPastCutoff: currentBacklog.secondsPastCutoff,
               lagMeasurementComplete,
             },
           );
@@ -307,6 +325,14 @@ export class BatchDataRetentionCleaner extends PeriodicExclusiveRunner {
           );
         }
 
+        if (projectCountMeasurementComplete) {
+          // selectedWorkloads is the leading PROJECT_LIMIT slice.
+          recordBacklog(
+            summarizeBacklog(observedWorkloads.slice(selectedWorkloads.length)),
+            lagMeasurementComplete,
+          );
+        }
+
         // Record successful deletion metrics
         recordIncrement(`${METRIC_PREFIX}.delete_successes`, 1, {
           table: this.tableName,
@@ -320,11 +346,29 @@ export class BatchDataRetentionCleaner extends PeriodicExclusiveRunner {
         );
       },
       () => {
+        if (observedBacklog) {
+          recordBacklog(observedBacklog, observedLagMeasurementComplete);
+        }
         recordIncrement(`${METRIC_PREFIX}.delete_failures`, 1, {
           table: this.tableName,
         });
       },
+      () => recordBacklog({ pendingProjects: 0, secondsPastCutoff: 0 }),
     );
+  }
+
+  private logCompletion(durationMs: number): void {
+    try {
+      logger.info(`${this.instanceName}: Retention run completed`, {
+        event: "periodic_runner.completed",
+        runner: RUNNER_NAME,
+        scope: this.tableName,
+        outcome: this.runOutcome,
+        durationMs,
+      });
+    } catch {
+      /** Best-effort logging preserves the cleanup outcome. */
+    }
   }
 
   /**
@@ -351,6 +395,7 @@ export class BatchDataRetentionCleaner extends PeriodicExclusiveRunner {
       return {
         observedWorkloads: [],
         selectedWorkloads: [],
+        projectCountMeasurementComplete: true,
         lagMeasurementComplete: true,
       };
     }
@@ -365,20 +410,12 @@ export class BatchDataRetentionCleaner extends PeriodicExclusiveRunner {
       }),
     );
 
-    // Step 3: Bound both the project parameters and returned candidates for
-    // each ClickHouse query. A completed query can return every matching
-    // project in its input chunk because both use the same configured limit.
-    const chunkSize = env.LANGFUSE_BATCH_DATA_RETENTION_CLEANER_CHUNK_SIZE;
-    const projectChunks: ProjectRetention[][] = [];
-    for (
-      let offset = 0;
-      offset < allProjectRetentions.length;
-      offset += chunkSize
-    ) {
-      projectChunks.push(
-        allProjectRetentions.slice(offset, offset + chunkSize),
-      );
-    }
+    // Step 3: Keep each bounded discovery chunk within one exact cutoff so
+    // its predicate uses a single project IN set and timestamp comparison.
+    const projectChunks = chunkProjectsByCutoff(
+      allProjectRetentions,
+      env.LANGFUSE_BATCH_DATA_RETENTION_CLEANER_CHUNK_SIZE,
+    );
 
     // Step 4: Oldest timestamp provides the main ordering signal and total
     // count breaks ties, but deletion must not depend on this grouped query
@@ -411,10 +448,11 @@ export class BatchDataRetentionCleaner extends PeriodicExclusiveRunner {
             );
             return {
               workloads: enrichment.workloads,
+              discoveryComplete: discovery.complete,
               complete: discovery.complete && enrichment.complete,
             };
           } catch (error) {
-            if (error instanceof BatchDataRetentionCleanerLeaseLostError) {
+            if (error instanceof PeriodicExclusiveRunnerLeaseLostError) {
               leaseLost = true;
             }
             throw error;
@@ -469,6 +507,9 @@ export class BatchDataRetentionCleaner extends PeriodicExclusiveRunner {
         0,
         env.LANGFUSE_BATCH_DATA_RETENTION_CLEANER_PROJECT_LIMIT,
       ),
+      projectCountMeasurementComplete: chunkResults.every(
+        (result) => result.discoveryComplete,
+      ),
       lagMeasurementComplete: chunkResults.every((result) => result.complete),
     };
   }
@@ -479,21 +520,17 @@ export class BatchDataRetentionCleaner extends PeriodicExclusiveRunner {
    */
   private async findExpiredProjectCandidates(
     timestampColumn: string,
-    projects: ProjectRetention[],
+    { projects, cutoff }: ProjectRetentionChunk,
   ): Promise<CandidateDiscoveryResult> {
     if (projects.length === 0) {
       return { candidates: [], complete: true };
     }
 
-    const { conditions, params } = buildRetentionConditions(
-      timestampColumn,
-      projects,
-    );
-
     const query = `
       SELECT DISTINCT project_id
       FROM ${this.tableName}
-      PREWHERE ${conditions}
+      PREWHERE project_id IN ({discoveryProjectIds: Array(String)})
+        AND ${timestampColumn} < {discoveryCutoff: ${cutoffParamType(timestampColumn)}}
       LIMIT {candidateLimit: UInt32}
     `;
 
@@ -507,8 +544,9 @@ export class BatchDataRetentionCleaner extends PeriodicExclusiveRunner {
       const stream = queryClickhouseStream<{ project_id: string }>({
         query,
         params: {
-          ...params,
-          candidateLimit: env.LANGFUSE_BATCH_DATA_RETENTION_CLEANER_CHUNK_SIZE,
+          discoveryProjectIds: projects.map((project) => project.projectId),
+          discoveryCutoff: cutoff,
+          candidateLimit: projects.length,
         },
         useMultipartParamsAuto: true,
         clickhouseConfigs: {
@@ -531,13 +569,14 @@ export class BatchDataRetentionCleaner extends PeriodicExclusiveRunner {
         await this.extendLockOnProgress();
       }
     } catch (error) {
-      if (error instanceof BatchDataRetentionCleanerLeaseLostError) {
+      if (error instanceof PeriodicExclusiveRunnerLeaseLostError) {
         throw error;
       }
       complete = false;
       recordIncrement(`${METRIC_PREFIX}.candidate_query_failures`, 1, {
         table: this.tableName,
       });
+      this.markRunFailed(error);
       logger.warn(`${this.instanceName}: Candidate query did not complete`, {
         error,
         candidatesFound: candidatesById.size,
@@ -611,7 +650,7 @@ export class BatchDataRetentionCleaner extends PeriodicExclusiveRunner {
             row.oldest_timestamp,
           );
           if (Number.isNaN(oldestTimestamp.getTime())) {
-            throw new Error(
+            throw new TypeError(
               `Invalid oldest timestamp for project ${row.project_id}`,
             );
           }
@@ -654,9 +693,11 @@ export class BatchDataRetentionCleaner extends PeriodicExclusiveRunner {
       await this.extendLockOnProgress();
       return { workloads, complete: true };
     } catch (error) {
-      if (error instanceof BatchDataRetentionCleanerLeaseLostError) {
+      if (error instanceof PeriodicExclusiveRunnerLeaseLostError) {
         throw error;
       }
+      // Preserve the APM error, but let a successful retry keep the runner outcome healthy.
+      traceException(error);
       logger.warn(
         `${this.instanceName}: Candidate enrichment failed; retrying on read-only`,
         {
@@ -678,10 +719,11 @@ export class BatchDataRetentionCleaner extends PeriodicExclusiveRunner {
         await this.extendLockOnProgress();
         return { workloads, complete: true };
       } catch (retryError) {
-        if (retryError instanceof BatchDataRetentionCleanerLeaseLostError) {
+        if (retryError instanceof PeriodicExclusiveRunnerLeaseLostError) {
           throw retryError;
         }
 
+        this.markRunFailed(retryError);
         recordIncrement(`${METRIC_PREFIX}.enrichment_query_failures`, 1, {
           table: this.tableName,
         });
@@ -736,4 +778,37 @@ export class BatchDataRetentionCleaner extends PeriodicExclusiveRunner {
       },
     });
   }
+}
+
+/** Keep discovery chunks bounded and tied to one exact serialized cutoff. */
+function chunkProjectsByCutoff(
+  projects: ProjectRetention[],
+  chunkSize: number,
+): ProjectRetentionChunk[] {
+  const projectsByCutoff = new Map<string, ProjectRetention[]>();
+  for (const project of projects) {
+    const cutoff = convertDateToClickhouseDateTime(project.cutoffDate);
+    const group = projectsByCutoff.get(cutoff);
+    if (group) {
+      group.push(project);
+    } else {
+      projectsByCutoff.set(cutoff, [project]);
+    }
+  }
+
+  const chunks: ProjectRetentionChunk[] = [];
+  for (const [cutoff, group] of projectsByCutoff) {
+    for (let offset = 0; offset < group.length; offset += chunkSize) {
+      chunks.push({
+        cutoff,
+        projects: group.slice(offset, offset + chunkSize),
+      });
+    }
+  }
+  return chunks;
+}
+
+interface ProjectRetentionChunk {
+  cutoff: string;
+  projects: ProjectRetention[];
 }

@@ -1,20 +1,27 @@
+// @vitest-environment node
+
 import {
   type FilterState,
   observationsTableCols,
   tracesTableCols,
+  decodeFiltersGeneric,
+  MAX_URL_FILTER_QUERY_LENGTH,
 } from "@langfuse/shared";
 import {
   buildTableFilterHref,
+  buildScoreRecordsHref,
   buildViewAsTableHint,
 } from "./buildTableFilterHref";
-import {
-  decodeFiltersGeneric,
-  MAX_URL_FILTER_QUERY_LENGTH,
-} from "@/src/features/filters/lib/filter-query-encoding";
 
 const DATE_RANGE = {
   from: new Date("2026-07-01T00:00:00.000Z"),
   to: new Date("2026-07-02T00:00:00.000Z"),
+};
+const ROOT_FILTER = {
+  column: "isRootObservation",
+  type: "boolean" as const,
+  operator: "=" as const,
+  value: true,
 };
 
 // Parse the ?filter= value the way the destination table does: the URL layer
@@ -114,6 +121,27 @@ describe("buildTableFilterHref", () => {
     expect(decoded.map((f) => f.column)).toEqual(["userId"]);
     expect(notApplicable.get("sessionId")).toMatch(/session/i);
   });
+
+  it.each([
+    ["v4", [ROOT_FILTER], false],
+    ["v3", [], true],
+  ] as const)(
+    "%s observations drill-down handles semantic roots",
+    (version, expectedFilters, expectsHint) => {
+      const result = buildTableFilterHref(
+        "proj-1",
+        "observations",
+        [ROOT_FILTER],
+        DATE_RANGE,
+        version,
+      );
+
+      expect(decodeHrefFilters(result.href)).toEqual(expectedFilters);
+      expect(buildViewAsTableHint(result)?.title ?? null).toEqual(
+        expectsHint ? expect.stringMatching(/v4/i) : null,
+      );
+    },
+  );
 
   it('drops a dashboard-global "Version" filter on an observations widget (parity with the widget query, which maps it to the dropped traceVersion)', () => {
     // The "stored" mapping variant the widget query uses resolves the legacy
@@ -288,5 +316,45 @@ describe("buildViewAsTableHint", () => {
     expect(result.notApplicable.size).toBe(1);
     expect(result.droppedForLength).toBe(1);
     expect(buildViewAsTableHint(result)?.count).toBe(2);
+  });
+});
+
+describe("score record drilldown", () => {
+  it("preserves score type scope, timestamps and explicit all-environment intent", () => {
+    const target = buildScoreRecordsHref(
+      "project",
+      "scores-numeric",
+      [
+        { column: "name", type: "string", operator: "=", value: "quality" },
+        {
+          column: "configId",
+          type: "string",
+          operator: "=",
+          value: "unsupported",
+        },
+      ],
+      DATE_RANGE,
+    );
+    const url = new URL("http://localhost" + target.href);
+    expect(url.pathname).toBe("/project/project/scores");
+    expect(url.searchParams.get("dateRange")).toBe(
+      `${DATE_RANGE.from.getTime()}-${DATE_RANGE.to.getTime()}`,
+    );
+    expect(decodeHrefFilters(target.href)).toEqual([
+      { column: "name", type: "string", operator: "=", value: "quality" },
+      {
+        column: "dataType",
+        type: "stringOptions",
+        operator: "any of",
+        value: ["NUMERIC", "BOOLEAN"],
+      },
+      {
+        column: "environment",
+        type: "string",
+        operator: "contains",
+        value: "",
+      },
+    ]);
+    expect(target.notApplicable.has("configId")).toBe(true);
   });
 });

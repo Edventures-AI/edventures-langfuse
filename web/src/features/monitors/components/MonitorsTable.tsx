@@ -1,34 +1,37 @@
-import { MoreVertical, PauseCircle, PlayCircle, SquarePen } from "lucide-react";
+/* eslint-disable no-nested-ternary, react/no-unstable-nested-components, @typescript-eslint/no-use-before-define */
+import {
+  MoreVertical,
+  PauseCircle,
+  PlayCircle,
+  SquarePen,
+  TrashIcon,
+} from "@langfuse/icons";
 import Link from "next/link";
 import { useRouter } from "next/router";
 import { useMemo } from "react";
 import { useMediaQuery } from "react-responsive";
 
-import { DeleteMonitorButton } from "@/src/components/deleteButton";
+import { ConnectedDeleteMonitorDialogController } from "./DeleteMonitorDialogController/ConnectedDeleteMonitorDialogController";
+import { IconOnlyButton } from "@/src/components/IconOnlyButton";
+import { DropdownMenu } from "@/src/components/design-system/DropdownMenu/DropdownMenu";
 import { DataTable } from "@/src/components/table/data-table";
 import { DataTableControls } from "@/src/components/table/data-table-controls";
-import { TableBadgeLoadingCell } from "@/src/components/table/loading-cells";
-import { ResizableFilterLayout } from "@/src/components/table/resizable-filter-layout";
+import { SearchableTableFilterLayout } from "@/src/components/table/resizable-filter-layout";
 import { type LangfuseColumnDef } from "@/src/components/table/types";
 import { Button } from "@/src/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/src/components/ui/dropdown-menu";
-import { monitorFilterConfig } from "@/src/features/filters/config/monitors-config";
+import { getMonitorFilterConfig } from "@/src/features/filters/config/monitors-config";
 import { useSidebarFilterState } from "@/src/features/filters/hooks/useSidebarFilterState";
 import { showErrorToast } from "@/src/features/notifications/showErrorToast";
 import { showSuccessToast } from "@/src/features/notifications/showSuccessToast";
 import { useOrderByState } from "@/src/features/orderBy/hooks/useOrderByState";
 import { useHasProjectAccess } from "@/src/features/rbac/utils/checkProjectAccess";
-import TagList from "@/src/features/tag/components/TagList";
+import { default as TagList } from "@/src/features/tag/components/TagList";
 import { usePaginationState } from "@/src/hooks/usePaginationState";
 import useProjectIdFromURL from "@/src/hooks/useProjectIdFromURL";
 import { api, type RouterInputs, type RouterOutputs } from "@/src/utils/api";
+import { classifyTrpcToastError } from "@/src/utils/trpcErrorClassification";
 import { cn } from "@/src/utils/tailwind";
-import { type FilterState } from "@langfuse/shared";
+import { type FilterState, TableViewPresetTableName } from "@langfuse/shared";
 import {
   type ListMonitorFilter,
   ListMonitorFilterSchema,
@@ -38,6 +41,16 @@ import {
 } from "@langfuse/shared/monitors";
 
 import { MonitorSeverityBadge } from "./MonitorSeverityBadge";
+import { default as useColumnOrder } from "@/src/features/column-visibility/hooks/useColumnOrder";
+import { default as useColumnVisibility } from "@/src/features/column-visibility/hooks/useColumnVisibility";
+import { DataTableToolbar } from "@/src/components/table/data-table-toolbar";
+import { useTableViewManager } from "@/src/components/table/table-view-presets/hooks/useTableViewManager";
+import { useTableViewFilterChange } from "@/src/components/table/table-view-presets/hooks/useTableViewFilterChange";
+import { TableSearchBar } from "@/src/features/search-bar/components/TableSearchBar";
+import { toObservedOptions } from "@/src/features/search-bar/lib/observed-options";
+
+import { monitorsFieldRegistry } from "@/src/features/monitors/constants/monitorsSearchRegistry";
+import { hasEmptyCheckboxSelection } from "@/src/features/filters/lib/sidebar-filter-actions";
 
 /** monitorsRefetchInterval keeps the list's severity and paused state current without a manual reload. */
 const monitorsRefetchInterval = 5_000;
@@ -57,10 +70,10 @@ export function MonitorsTable() {
   const router = useRouter();
   const projectId = useProjectIdFromURL() ?? "";
   const utils = api.useUtils();
-  /** hasCUDAccess gates the edit, pause/resume, and delete row actions behind the monitors:CUD RBAC scope. */
+  /** hasCUDAccess gates the edit, pause/resume, and delete row actions behind the alerts:CUD RBAC scope. */
   const hasCUDAccess = useHasProjectAccess({
     projectId,
-    scope: "monitors:CUD",
+    scope: "alerts:CUD",
   });
   /** isWiderThanPhone is true at viewports wider than the main nav's drawer breakpoint (768px / Tailwind `md`), the threshold at which the Tags column appears. */
   const isWiderThanPhone = useMediaQuery({ query: "(min-width: 768px)" });
@@ -70,8 +83,9 @@ export function MonitorsTable() {
     onSuccess: async (_data, variables) => {
       await utils.monitors.invalidate();
       showSuccessToast({
-        title:
-          variables.status === "PAUSED" ? "Monitor paused" : "Monitor resumed",
+        operation:
+          variables.status === "PAUSED" ? "monitor.pause" : "monitor.resume",
+        title: variables.status === "PAUSED" ? "Alert paused" : "Alert resumed",
         description:
           variables.status === "PAUSED"
             ? "Evaluations are halted until you resume."
@@ -79,7 +93,11 @@ export function MonitorsTable() {
       });
     },
     onError: (e) =>
-      showErrorToast("Failed to update monitor status", e.message),
+      showErrorToast(
+        "Failed to update alert status",
+        e.message,
+        classifyTrpcToastError(e, "monitor.status_update"),
+      ),
   });
 
   /** paginationState is the bound page index + size, defaulting to 50 per page and synced to the `pageIndex`/`pageSize` URL params. */
@@ -120,15 +138,25 @@ export function MonitorsTable() {
           displayValue: value.replace(/_/g, " "),
         })),
       tags: filterOptions.data?.tags.map((t) => ({ value: t.value })) ?? [],
+      evaluatorId: filterOptions.data?.evaluators ?? [],
     }),
     [filterOptions.data],
   );
 
+  const monitorFilterConfig = useMemo(
+    () =>
+      getMonitorFilterConfig((filterOptions.data?.evaluators.length ?? 0) > 0),
+    [filterOptions.data?.evaluators.length],
+  );
+
   /** queryFilter is the bound sidebar filter state, synced to the URL and to session storage per project. */
+  const { viewControllersRef, onExplicitFilterStateChange } =
+    useTableViewFilterChange();
   const queryFilter = useSidebarFilterState(
     monitorFilterConfig,
     newFilterOptions,
     {
+      onExplicitFilterStateChange,
       loading: filterOptions.isPending,
       stateLocation: "urlAndSessionStorage",
       sessionFilterContextId: projectId ?? null,
@@ -167,7 +195,7 @@ export function MonitorsTable() {
       size: 100,
       minSize: 100,
       maxSize: 100,
-      loadingCell: <TableBadgeLoadingCell className="h-6 w-20" />,
+      loadingCell: <div className="bg-skeleton h-6 w-20 shrink-0 rounded-sm" />,
       cell: ({ row }) => (
         <MonitorSeverityBadge severity={row.original.severity} />
       ),
@@ -212,7 +240,6 @@ export function MonitorsTable() {
                   selectedTags={row.original.tags ?? []}
                   isLoading={false}
                   viewOnly
-                  isTableCell
                 />
               </div>
             ),
@@ -229,30 +256,117 @@ export function MonitorsTable() {
       minSize: 120,
       maxSize: 120,
       cell: ({ row }) => (
-        <MonitorRowActions
-          monitor={row.original}
+        <ConnectedDeleteMonitorDialogController
+          itemId={row.original.id}
+          monitorName={row.original.name}
           projectId={projectId}
-          hasCUDAccess={hasCUDAccess}
-          collapsed={!isWiderThanPhone}
-          isStatusPending={statusMutation.isPending}
-          onToggleStatus={() =>
-            statusMutation.mutate(buildStatusToggleUpdate(row.original))
-          }
-        />
+        >
+          {({ openDialog, disabledReason }) => (
+            <MonitorRowActions
+              monitor={row.original}
+              projectId={projectId}
+              hasCUDAccess={hasCUDAccess}
+              collapsed={!isWiderThanPhone}
+              isStatusPending={statusMutation.isPending}
+              onToggleStatus={() =>
+                statusMutation.mutate(buildStatusToggleUpdate(row.original))
+              }
+              onDelete={openDialog}
+              deleteDisabledReason={disabledReason}
+            />
+          )}
+        </ConnectedDeleteMonitorDialogController>
       ),
     },
   ];
 
+  const [columnVisibility, setColumnVisibility] =
+    useColumnVisibility<MonitorRow>("monitorsColumnVisibility", columns);
+  const [columnOrder, setColumnOrder] = useColumnOrder<MonitorRow>(
+    "monitorsColumnOrder",
+    columns,
+  );
+  const { isLoading: isViewLoading, ...viewControllers } = useTableViewManager({
+    tableName: TableViewPresetTableName.Monitors,
+    projectId,
+    stateUpdaters: {
+      setColumnOrder,
+      setColumnVisibility,
+      setOrderBy: setOrderByState,
+      setFilters: (filters) =>
+        queryFilter.setFilterState(filters, { origin: "saved_view" }),
+      setExpandedFilters: queryFilter.onExpandedChange,
+    },
+    validationContext: {
+      columns,
+      filterColumnDefinition: monitorFilterConfig.columnDefinitions,
+      expandableFilterColumns: monitorFilterConfig.facets.map(
+        (facet) => facet.column,
+      ),
+    },
+    currentFilterState: queryFilter.explicitFilterState,
+    currentExpandedFilters: queryFilter.expanded,
+  });
+  viewControllersRef.current = viewControllers;
+  const handleColumnOrderChange: typeof setColumnOrder = (next) => {
+    const value = typeof next === "function" ? next(columnOrder) : next;
+    viewControllers.handleUserStateChange(columnOrder, value);
+    setColumnOrder(value);
+  };
+  const handleColumnVisibilityChange: typeof setColumnVisibility = (next) => {
+    const value = typeof next === "function" ? next(columnVisibility) : next;
+    viewControllers.handleUserStateChange(columnVisibility, value);
+    setColumnVisibility(value);
+  };
+
   return (
     <div className="flex h-full w-full flex-col">
-      <ResizableFilterLayout>
-        <DataTableControls queryFilter={queryFilter} />
+      <SearchableTableFilterLayout
+        search={
+          <TableSearchBar
+            size="large"
+            key={`${projectId}:${viewControllers.filterEditorResetKey}:${queryFilter.draftResetKey}`}
+            projectId={projectId}
+            tableName="monitors"
+            registry={monitorsFieldRegistry(monitorFilterConfig)}
+            filterState={queryFilter.searchBarFilterState}
+            setFilterState={queryFilter.setFilterState}
+            observed={toObservedOptions(
+              newFilterOptions,
+              filterOptions.isPending,
+            )}
+            isV4={false}
+          />
+        }
+        toolbar={
+          <DataTableToolbar
+            tableName="monitors"
+            columns={columns}
+            filterState={queryFilter.explicitFilterState}
+            columnVisibility={columnVisibility}
+            setColumnVisibility={handleColumnVisibilityChange}
+            columnOrder={columnOrder}
+            setColumnOrder={handleColumnOrderChange}
+            orderByState={orderByState}
+            isV4={false}
+            viewConfig={{
+              tableName: TableViewPresetTableName.Monitors,
+              projectId,
+              controllers: viewControllers,
+            }}
+          />
+        }
+      >
+        <DataTableControls
+          key={viewControllers.filterEditorResetKey}
+          queryFilter={queryFilter}
+        />
         <div className="flex flex-1 flex-col overflow-hidden">
           <DataTable
             tableName="monitors"
             columns={columns}
             data={
-              monitors.isLoading
+              monitors.isLoading || isViewLoading
                 ? { isLoading: true, isError: false }
                 : monitors.isError
                   ? {
@@ -267,7 +381,14 @@ export function MonitorsTable() {
                     }
             }
             orderBy={orderByState}
-            setOrderBy={setOrderByState}
+            setOrderBy={(next) => {
+              viewControllers.handleUserStateChange(orderByState, next);
+              setOrderByState(next);
+            }}
+            columnOrder={columnOrder}
+            onColumnOrderChange={handleColumnOrderChange}
+            columnVisibility={columnVisibility}
+            onColumnVisibilityChange={handleColumnVisibilityChange}
             pagination={{
               totalCount: monitors.data?.totalCount ?? null,
               onChange: setPaginationState,
@@ -280,7 +401,7 @@ export function MonitorsTable() {
             cellPadding="comfortable"
           />
         </div>
-      </ResizableFilterLayout>
+      </SearchableTableFilterLayout>
     </div>
   );
 }
@@ -293,6 +414,8 @@ function MonitorRowActions({
   collapsed,
   isStatusPending,
   onToggleStatus,
+  onDelete,
+  deleteDisabledReason,
 }: {
   monitor: MonitorRow;
   projectId: string;
@@ -301,92 +424,108 @@ function MonitorRowActions({
   isStatusPending: boolean;
   /** onToggleStatus flips the monitor between ACTIVE and PAUSED. */
   onToggleStatus: () => void;
+  onDelete: () => void;
+  deleteDisabledReason?: string;
 }) {
   const isPaused = monitor.status === "PAUSED";
-
-  const editButton = (
-    <Button
-      asChild
-      variant="ghost"
-      size={collapsed ? "default" : "icon"}
-      disabled={!hasCUDAccess}
-      aria-label="Edit monitor"
-      title="Edit"
-      className={cn(!collapsed && rowActionIconColors)}
-    >
-      <Link
-        href={monitorHref(projectId, monitor.id)}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <SquarePen className="h-4 w-4" aria-hidden="true" />
-        {collapsed ? <span className="ml-2">Edit</span> : null}
-      </Link>
-    </Button>
-  );
-
-  const pauseButton = (
-    <Button
-      variant="ghost"
-      size={collapsed ? "default" : "icon"}
-      disabled={!hasCUDAccess || isStatusPending}
-      aria-label={isPaused ? "Resume monitor" : "Pause monitor"}
-      title={isPaused ? "Resume" : "Pause"}
-      className={cn(!collapsed && rowActionIconColors)}
-      onClick={(e) => {
-        e.stopPropagation();
-        onToggleStatus();
-      }}
-    >
-      {isPaused ? (
-        <PlayCircle className="h-4.5 w-4.5" aria-hidden="true" />
-      ) : (
-        <PauseCircle className="h-4.5 w-4.5" aria-hidden="true" />
-      )}
-      {collapsed ? (
-        <span className="ml-2">{isPaused ? "Resume" : "Pause"}</span>
-      ) : null}
-    </Button>
-  );
-
-  const deleteButton = (
-    <DeleteMonitorButton
-      itemId={monitor.id}
-      projectId={projectId}
-      isTableAction
-      icon={!collapsed}
-      variant="ghost"
-      title="Delete"
-      className={cn(!collapsed && rowActionIconColors)}
-    />
-  );
-
-  if (collapsed) {
-    return (
-      <div onClick={(e) => e.stopPropagation()}>
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button size="xs" variant="ghost" aria-label="Monitor actions">
-              <MoreVertical className="h-4 w-4" />
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent className="flex flex-col *:w-full *:justify-start">
-            <DropdownMenuItem asChild>{pauseButton}</DropdownMenuItem>
-            <DropdownMenuItem asChild>{editButton}</DropdownMenuItem>
-            <DropdownMenuItem asChild>{deleteButton}</DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </div>
-    );
-  }
+  const permissionDenied = hasCUDAccess
+    ? undefined
+    : { reason: "You don't have permission to manage this alert." };
 
   return (
     <div
-      className="flex items-center gap-0"
+      className={collapsed ? undefined : "flex items-center gap-0"}
       onClick={(e) => e.stopPropagation()}
     >
-      {pauseButton}
-      {editButton}
-      {deleteButton}
+      {collapsed ? (
+        <DropdownMenu
+          ariaLabel="Alert actions"
+          items={[
+            {
+              type: "item",
+              id: "toggle-status",
+              title: isPaused ? "Resume" : "Pause",
+              icon: isPaused ? PlayCircle : PauseCircle,
+              disabled:
+                permissionDenied ??
+                (isStatusPending
+                  ? { reason: "The alert status is being updated." }
+                  : undefined),
+              onClick: onToggleStatus,
+            },
+            {
+              type: "item",
+              id: "edit",
+              title: "Edit",
+              icon: SquarePen,
+              disabled: permissionDenied,
+              href: monitorHref(projectId, monitor.id),
+            },
+            {
+              type: "item",
+              id: "delete",
+              title: "Delete",
+              icon: TrashIcon,
+              disabled: deleteDisabledReason
+                ? { reason: deleteDisabledReason }
+                : undefined,
+              onClick: onDelete,
+            },
+          ]}
+        >
+          {({ getTriggerProps }) => (
+            <Button
+              {...getTriggerProps()}
+              size="xs"
+              variant="ghost"
+              aria-label="Alert actions"
+            >
+              <MoreVertical size="sm" color="default" />
+            </Button>
+          )}
+        </DropdownMenu>
+      ) : (
+        <>
+          <Button
+            variant="ghost"
+            size="icon"
+            disabled={!hasCUDAccess || isStatusPending}
+            aria-label={isPaused ? "Resume alert" : "Pause alert"}
+            title={isPaused ? "Resume" : "Pause"}
+            className={rowActionIconColors}
+            onClick={onToggleStatus}
+          >
+            {isPaused ? (
+              <PlayCircle size="lg" color="default" aria-hidden="true" />
+            ) : (
+              <PauseCircle size="lg" color="default" aria-hidden="true" />
+            )}
+          </Button>
+          <Button
+            asChild
+            variant="ghost"
+            size="icon"
+            disabled={!hasCUDAccess}
+            aria-label="Edit alert"
+            title="Edit"
+            className={rowActionIconColors}
+          >
+            <Link href={monitorHref(projectId, monitor.id)}>
+              <SquarePen size="base" color="default" aria-hidden="true" />
+            </Link>
+          </Button>
+          <IconOnlyButton
+            icon={<TrashIcon size="base" />}
+            label="Delete"
+            aria-label="delete"
+            disabledReason={deleteDisabledReason}
+            variant="ghost"
+            size="icon"
+            className={rowActionIconColors}
+            onClick={onDelete}
+          />
+        </>
+      )}
     </div>
   );
 }
@@ -395,7 +534,29 @@ function MonitorRowActions({
 const filterStateToListMonitorFilter = (
   state: FilterState,
 ): ListMonitorFilter => {
-  const parsed = ListMonitorFilterSchema.safeParse(state);
+  const emptyColumns = new Set(
+    state
+      .filter((filter) => hasEmptyCheckboxSelection(state, filter.column))
+      .map((filter) => filter.column),
+  );
+  // The monitor API allows only one filter per column. Excluding every
+  // severity is a valid contradiction, independent of loaded facet options.
+  const requestState: FilterState =
+    emptyColumns.size > 0
+      ? [
+          ...state.filter(
+            (filter) =>
+              !emptyColumns.has(filter.column) && filter.column !== "severity",
+          ),
+          {
+            column: "severity",
+            type: "stringOptions",
+            operator: "none of",
+            value: MonitorSeveritySchema.options,
+          },
+        ]
+      : state;
+  const parsed = ListMonitorFilterSchema.safeParse(requestState);
   if (!parsed.success) return [];
   return parsed.data.map((row) => {
     if (
@@ -411,7 +572,7 @@ const filterStateToListMonitorFilter = (
 
 /** monitorHref is the project-scoped path to a monitor's page, the row-click and edit-action target. */
 const monitorHref = (projectId: string, monitorId: string): string =>
-  `/project/${projectId}/monitors/${encodeURIComponent(monitorId)}`;
+  `/project/${projectId}/alerts/${encodeURIComponent(monitorId)}`;
 
 /** buildStatusToggleUpdate returns a full update payload with only the status flipped between ACTIVE and PAUSED. */
 const buildStatusToggleUpdate = (monitor: Monitor): UpdateMonitor => ({
@@ -426,12 +587,14 @@ const buildStatusToggleUpdate = (monitor: Monitor): UpdateMonitor => ({
   warningThreshold: monitor.warningThreshold,
   noData: monitor.noData,
   renotify: monitor.renotify,
+  notifyOnRecovery: monitor.notifyOnRecovery,
   name: monitor.name,
   tags: monitor.tags,
   triggerIds: monitor.triggerIds,
   status: monitor.status === "PAUSED" ? "ACTIVE" : "PAUSED",
 });
 
+/** @internal */
 export const __test = {
   filterStateToListMonitorFilter,
   buildStatusToggleUpdate,

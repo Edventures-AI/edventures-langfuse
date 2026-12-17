@@ -4,6 +4,9 @@ import {
   LISTABLE_SCORE_TYPES,
   type NumericEventsTableColumnId,
   filterAndValidateDbScoreList,
+  type timeFilter,
+  type FilterState,
+  type AgentScope,
 } from "@langfuse/shared";
 import {
   getObservationsCountsFromEventsTable,
@@ -11,6 +14,7 @@ import {
   getCategoricalScoresGroupedByName,
   getEventsFilterOptionsForColumns,
   getEventsFilterOptionValuesPage,
+  getEventsMetadataValues,
   getEventsNumericStatsByFilterColumn,
   getNumericScoresGroupedByName,
   getBooleanScoresGroupedByName,
@@ -19,13 +23,17 @@ import {
   getScoresForObservations,
   getScoresForTraces,
   logger,
-  traceException,
   type EventBatchIOResult,
-  type EventFilterOptionColumn,
+  type EventsToolData,
+  type ClickhouseQueryOpts,
+  agentScopeConditions,
 } from "@langfuse/shared/src/server";
-import { type timeFilter, type FilterState } from "@langfuse/shared";
+import {
+  // oxlint-disable-next-line @repo/no-restricted-clickhouse-imports -- existing use of the legacy ClickHouse query layer
+  EVENTS_APPROX_TOTAL_COUNT_MARKER,
+  type EventFilterOptionColumn,
+} from "@langfuse/shared/src/server/queries/clickhouse-sql";
 import { aggregateScores } from "@/src/features/scores/lib/aggregateScores";
-
 type TimeFilter = z.infer<typeof timeFilter>;
 
 const TRACE_SCORE_SCOPE_FILTER: FilterCondition[] = [
@@ -73,18 +81,33 @@ const TRACE_SCOPED_SCORE_FILTER: FilterCondition[] = [
   },
 ];
 
-interface GetObservationsListParams {
+interface GetObservationsListBaseParams {
   projectId: string;
+  agentScope?: AgentScope;
   filter: any[];
   searchQuery?: string;
   searchType: any[];
+  limit: number;
+}
+
+interface GetObservationsListParams extends GetObservationsListBaseParams {
   orderBy: any;
   page: number;
-  limit: number;
+  /** Tool fields to return; defaults to `"none"`. */
+  toolData?: EventsToolData;
+}
+
+interface GetObservationsCursorListParams extends GetObservationsListBaseParams {
+  cursor?: {
+    lastStartTimeTo: Date;
+    lastTraceId: string;
+    lastId: string;
+  };
 }
 
 interface GetObservationsCountParams {
   projectId: string;
+  agentScope?: AgentScope;
   filter: any[];
   searchQuery?: string;
   searchType: any[];
@@ -100,9 +123,28 @@ interface GetObservationsFilterOptionsParams {
   columns?: readonly EventFilterOptionsColumn[];
 }
 
+interface GetEventFilterOptionsParams extends GetObservationsFilterOptionsParams {
+  agentScope?: AgentScope;
+  /**
+   * Full-text search is intentionally not part of facet refinement: repeating
+   * that scan for filter options is prohibitively expensive.
+   */
+  filter?: FilterState;
+  /**
+   * When true, the bulk facet query also returns the approximate total
+   * observation count matching `filter` (`uniq(span_id)` over the same facet
+   * scan) for the traces-table footer "Total ≈ X". The scan honors `filter`
+   * (incl. score filters) but not input/output/comment (dropped upstream, so
+   * `omitCounts` → the count is flagged partial) nor full-text search. Set only
+   * on the eager bulk request so the count is computed once.
+   */
+  includeApproxCount?: boolean;
+}
+
 type EventFilterValueOption = {
   value: string;
   count?: number;
+  displayValue?: string;
 };
 
 // Subset of event filter option columns returned by the bulk filter-options response.
@@ -116,15 +158,23 @@ const EVENT_FILTER_OPTION_COLUMNS = [
   "type",
   "userId",
   "version",
+  "release",
   "sessionId",
   "level",
   "environment",
+  "ingestionApiKey",
+  "ingestionSdkName",
+  "ingestionSdkVersion",
+  "ingestionSource",
   "experimentDatasetId",
   "experimentId",
   "experimentName",
   "isRootObservation",
   "toolNames",
   "calledToolNames",
+  "skillNamesAvailable",
+  "skillsNamesLoaded",
+  "metadataKeys",
 ] as const satisfies readonly EventFilterOptionColumn[];
 
 const EVENT_SCORE_FILTER_OPTION_COLUMNS = [
@@ -222,6 +272,7 @@ const toScoreTimestampFilters = (
 export async function getEventList(params: GetObservationsListParams) {
   const queryOpts = {
     projectId: params.projectId,
+    extraEventsConditions: agentScopeConditions(params.agentScope),
     filter: params.filter,
     searchQuery: params.searchQuery,
     searchType: params.searchType,
@@ -229,9 +280,50 @@ export async function getEventList(params: GetObservationsListParams) {
     limit: params.limit + 1,
     offset: (params.page - 1) * params.limit, // Page is 1-indexed (page 1 = offset 0)
     selectIOAndMetadata: false, // Exclude I/O for performance - fetched separately via batchIO endpoint
+    toolData: params.toolData,
     renderingProps: { truncated: true, shouldJsonParse: false },
   };
 
+  return getEventListPage(params, queryOpts);
+}
+
+export async function getEventListCursor(
+  params: GetObservationsCursorListParams,
+) {
+  const page = await getEventListPage(params, {
+    projectId: params.projectId,
+    extraEventsConditions: agentScopeConditions(params.agentScope),
+    filter: params.filter,
+    searchQuery: params.searchQuery,
+    searchType: params.searchType,
+    limit: params.limit + 1,
+    cursorPagination: true,
+    cursor: params.cursor,
+    dedupeBySpanId: true,
+    selectIOAndMetadata: false,
+    renderingProps: { truncated: true, shouldJsonParse: false },
+  });
+  const boundary = page.observations.at(-1);
+
+  return {
+    ...page,
+    nextCursor:
+      page.hasMore && boundary
+        ? {
+            lastStartTimeTo: boundary.startTime,
+            // The ClickHouse column is non-null; the domain adapter represents
+            // its empty-string sentinel as null.
+            lastTraceId: boundary.traceId ?? "",
+            lastId: boundary.id,
+          }
+        : undefined,
+  };
+}
+
+async function getEventListPage(
+  params: GetObservationsListBaseParams,
+  queryOpts: Parameters<typeof getObservationsWithModelDataFromEventsTable>[0],
+) {
   const fetchedObservations =
     await getObservationsWithModelDataFromEventsTable(queryOpts);
   const hasMore = fetchedObservations.length > params.limit;
@@ -277,6 +369,7 @@ export async function getEventList(params: GetObservationsListParams) {
       minTimestamp: minStartTime,
       excludeMetadata: true,
       includeHasMetadata: true,
+      preferredClickhouseService: "ReadOnly",
     }),
     traceIds.length > 0
       ? getScoresForTraces({
@@ -293,13 +386,15 @@ export async function getEventList(params: GetObservationsListParams) {
     scores,
     dataTypes: LISTABLE_SCORE_TYPES,
     includeHasMetadata: true,
-    onParseError: traceException,
+    onParseError: (error) =>
+      logger.warn("Invalid score omitted from response", { error }),
   });
   const validatedTraceScores = filterAndValidateDbScoreList({
     scores: traceScores,
     dataTypes: LISTABLE_SCORE_TYPES,
     includeHasMetadata: true,
-    onParseError: traceException,
+    onParseError: (error) =>
+      logger.warn("Invalid score omitted from response", { error }),
   });
 
   const scoresByObservationId = new Map<
@@ -359,6 +454,7 @@ export async function getEventList(params: GetObservationsListParams) {
 export async function getEventCount(params: GetObservationsCountParams) {
   const queryOpts = {
     projectId: params.projectId,
+    extraEventsConditions: agentScopeConditions(params.agentScope),
     filter: params.filter,
     searchQuery: params.searchQuery,
     searchType: params.searchType,
@@ -383,13 +479,63 @@ const toFilterValueOptions = (
 ): EventFilterValueOption[] =>
   items
     .filter((item) => item.column === column)
-    .map((item) => ({ value: item.value, count: item.count }));
+    .map((item) => ({
+      value: item.value,
+      count: item.count,
+      ...(item.displayValue && item.displayValue.length > 0
+        ? { displayValue: item.displayValue }
+        : {}),
+    }));
 
 const EVENT_FILTER_VALUE_ONLY_COLUMNS = new Set<EventFilterOptionColumn>([
   "traceTags",
   "toolNames",
   "calledToolNames",
+  "skillNamesAvailable",
+  "skillsNamesLoaded",
 ]);
+
+const EVENT_FILTER_OPTIONS_NON_PARTICIPATING_COLUMNS = new Set([
+  "input",
+  "output",
+  "commentCount",
+  "commentContent",
+  "topics",
+]);
+
+/** @internal */
+export const partitionEventFilterOptionsFilter = (
+  filter: FilterState = [],
+): {
+  participatingFilter: FilterState;
+  omitCounts: boolean;
+} => {
+  const participatingFilter: FilterState = [];
+  let omitCounts = false;
+
+  for (const filterItem of filter) {
+    // The dedicated startTimeFilter remains authoritative for the bounded
+    // facet query and its score lookback.
+    if (
+      filterItem.type === "datetime" &&
+      (filterItem.column === "startTime" || filterItem.column === "Start Time")
+    ) {
+      continue;
+    }
+
+    if (
+      filterItem.type === "positionInTrace" ||
+      EVENT_FILTER_OPTIONS_NON_PARTICIPATING_COLUMNS.has(filterItem.column)
+    ) {
+      omitCounts = true;
+      continue;
+    }
+
+    participatingFilter.push(filterItem);
+  }
+
+  return { participatingFilter, omitCounts };
+};
 
 type EventFilterOptionsByColumn = Record<
   (typeof EVENT_FILTER_OPTION_COLUMNS)[number],
@@ -399,10 +545,11 @@ type EventFilterOptionsByColumn = Record<
 const toEventFilterValueOptions = (
   items: EventFilterOptionRow[],
   column: EventFilterOptionColumn,
+  omitCounts: boolean,
 ): EventFilterValueOption[] => {
   const options = toFilterValueOptions(items, column);
 
-  return EVENT_FILTER_VALUE_ONLY_COLUMNS.has(column)
+  return omitCounts || EVENT_FILTER_VALUE_ONLY_COLUMNS.has(column)
     ? options.map(({ value }) => ({ value }))
     : options;
 };
@@ -414,9 +561,10 @@ const toEventFilterValueOptions = (
 const toEventFilterOptionsByColumn = (
   items: EventFilterOptionRow[],
   columns: readonly (keyof EventFilterOptionsByColumn)[],
+  omitCounts: boolean,
 ): Partial<EventFilterOptionsByColumn> =>
   columns.reduce((acc, column) => {
-    acc[column] = toEventFilterValueOptions(items, column);
+    acc[column] = toEventFilterValueOptions(items, column, omitCounts);
     return acc;
   }, {} as Partial<EventFilterOptionsByColumn>);
 
@@ -488,6 +636,7 @@ export async function getEventFilterValuePage(
   params: GetObservationsFilterOptionsParams & {
     column:
       | "traceTags"
+      | "isRootObservation"
       | "hasParentObservation"
       | "providedModelName"
       | "modelId"
@@ -502,6 +651,7 @@ export async function getEventFilterValuePage(
       | "promptName";
     limit: number;
     offset: number;
+    clickhouseSettings?: ClickhouseQueryOpts["clickhouseSettings"];
   },
 ) {
   const scopedParams = ensureStartTimeFilterForEventFilterOptions(params);
@@ -515,6 +665,7 @@ export async function getEventFilterValuePage(
     column,
     limit: queryLimit,
     offset,
+    clickhouseSettings: scopedParams.clickhouseSettings,
   });
 
   const values = rows.map((row) =>
@@ -538,25 +689,35 @@ export async function getEventFilterNumericRange(
       NumericEventsTableColumnId,
       "inputTokens" | "outputTokens" | "inputCost" | "outputCost"
     >;
+    clickhouseSettings?: ClickhouseQueryOpts["clickhouseSettings"];
   },
 ) {
   const scopedParams = ensureStartTimeFilterForEventFilterOptions(params);
   const { projectId, column } = scopedParams;
   const { eventsFilter } = getEventFilterOptionsScope(scopedParams);
 
-  return getEventsNumericStatsByFilterColumn(projectId, eventsFilter, column);
+  return getEventsNumericStatsByFilterColumn(
+    projectId,
+    eventsFilter,
+    column,
+    scopedParams.clickhouseSettings,
+  );
 }
 
 /**
  * Get all available filter options for events table
  */
 export async function getEventFilterOptions(
-  params: GetObservationsFilterOptionsParams,
+  params: GetEventFilterOptionsParams,
 ) {
   const scopedParams = ensureStartTimeFilterForEventFilterOptions(params);
   const { projectId, columns = EVENT_FILTER_OPTIONS_COLUMNS } = scopedParams;
+  const { participatingFilter, omitCounts } = partitionEventFilterOptionsFilter(
+    scopedParams.filter,
+  );
   const { eventsFilter, traceTimestampFilters, traceScoreTimestampFilters } =
     getEventFilterOptionsScope(scopedParams);
+  const refinedEventsFilter = eventsFilter.concat(participatingFilter);
   const requestedColumns = new Set<EventFilterOptionsColumn>(columns);
   const eventColumns = EVENT_FILTER_OPTION_COLUMNS.filter((column) =>
     requestedColumns.has(column),
@@ -650,8 +811,13 @@ export async function getEventFilterOptions(
     eventColumns.length > 0
       ? getEventsFilterOptionsForColumns({
           projectId,
-          filter: eventsFilter,
+          extraEventsConditions: agentScopeConditions(scopedParams.agentScope),
+          filter: refinedEventsFilter,
           columns: eventColumns,
+          // Only the eager bulk request sets includeApproxCount, so the
+          // approximate total is computed once (riding this scan), not per lazy
+          // facet. uniq(span_id) over this scan already honors refinedEventsFilter.
+          includeApproxCount: scopedParams.includeApproxCount,
         })
       : Promise.resolve([]),
   ]);
@@ -668,7 +834,24 @@ export async function getEventFilterOptions(
   const eventFilterOptionsByColumn = toEventFilterOptionsByColumn(
     eventFilterOptions,
     eventColumns,
+    omitCounts,
   );
+
+  // Approximate total observation count for the footer "Total ≈ X": the bulk
+  // facet query returns it as a sentinel row (only when includeApproxCount was
+  // set — i.e. the eager request). `null` when not requested.
+  const approxTotalCountRow = eventFilterOptions.find(
+    (row) => (row.column as string) === EVENTS_APPROX_TOTAL_COUNT_MARKER,
+  );
+  const approxTotalCount = approxTotalCountRow
+    ? Number(approxTotalCountRow.count)
+    : null;
+  // Partial scope: the facet scan omits input/output/comment filters
+  // (`omitCounts`), so the count over-counts vs the visible rows — the UI marks
+  // it and drops the "within a few percent" claim. Score filters ARE honored
+  // by the scan. (Full-text search isn't part of this query, so the client ORs
+  // in its own searchQuery signal.)
+  const approxTotalCountIsPartial = approxTotalCount !== null && omitCounts;
 
   // name → the level(s) the name actually exists at, SPLIT PER DATA-TYPE
   // class: a name can be reused across types at different levels (a NUMERIC
@@ -685,13 +868,19 @@ export async function getEventFilterOptions(
     score: { name: string; dataType: string },
     level: "observation" | "trace",
   ): void => {
-    const typeClass =
-      score.dataType === "NUMERIC"
-        ? "numeric"
-        : score.dataType === "BOOLEAN"
-          ? "boolean"
-          : "categorical"; // CATEGORICAL + TEXT
-    const levels = (scoreNameLevelsByType[typeClass][score.name] ??= []);
+    const typeClass = (() => {
+      if (score.dataType === "NUMERIC") {
+        return "numeric";
+      }
+      if (score.dataType === "BOOLEAN") {
+        return "boolean";
+      }
+      return "categorical";
+    })(); // CATEGORICAL + TEXT
+    if (scoreNameLevelsByType[typeClass][score.name] === undefined) {
+      scoreNameLevelsByType[typeClass][score.name] = [];
+    }
+    const levels = scoreNameLevelsByType[typeClass][score.name];
     if (!levels.includes(level)) levels.push(level);
   };
   observationLevelScoreNames.forEach((score) =>
@@ -707,6 +896,13 @@ export async function getEventFilterOptions(
   // column only offers names its filter can match (LFE-10596).
   return {
     ...eventFilterOptionsByColumn,
+    // Approximate total observation count for the footer "Total ≈ X". Included
+    // ONLY when requested (the eager bulk query), so callers that didn't ask —
+    // lazy per-column facet requests, the sidebar/search-bar option loaders —
+    // don't carry stray count keys (mirrors the conditional score keys below).
+    ...(scopedParams.includeApproxCount
+      ? { approxTotalCount, approxTotalCountIsPartial }
+      : {}),
     ...(shouldLoadScoresAvg
       ? { scores_avg: numericScoreNames.map((score) => score.name) }
       : {}),
@@ -739,9 +935,27 @@ export async function getEventFilterOptions(
   };
 }
 
+/** getEventMetadataValues returns the most common values observed for one metadata key. */
+export async function getEventMetadataValues(
+  params: GetObservationsFilterOptionsParams & { key: string },
+): Promise<EventFilterValueOption[]> {
+  const scopedParams = ensureStartTimeFilterForEventFilterOptions(params);
+  const { projectId, key } = scopedParams;
+  const { eventsFilter } = getEventFilterOptionsScope(scopedParams);
+
+  const rows = await getEventsMetadataValues({
+    projectId,
+    filter: eventsFilter,
+    key,
+  });
+
+  return rows.map((row) => ({ value: row.value, count: row.count }));
+}
+
 interface GetEventBatchIOParams<
   TIncludeExperiment extends boolean = false,
   TIncludeToolCalls extends boolean = false,
+  TIncludeSkills extends boolean = false,
 > {
   projectId: string;
   observations: Array<{
@@ -751,9 +965,12 @@ interface GetEventBatchIOParams<
   minStartTime: Date;
   maxStartTime: Date;
   truncated?: boolean;
+  ioCharLimit?: number;
+  sessionId?: string;
   includeExperimentFields?: TIncludeExperiment;
   /** Opt-in: tool-call arrays can be large; only eval consumers need them. */
   includeToolCallFields?: TIncludeToolCalls;
+  includeSkillFields?: TIncludeSkills;
 }
 
 /**
@@ -762,16 +979,28 @@ interface GetEventBatchIOParams<
 export async function getEventBatchIO<
   TIncludeExperiment extends boolean = false,
   TIncludeToolCalls extends boolean = false,
+  TIncludeSkills extends boolean = false,
 >(
-  params: GetEventBatchIOParams<TIncludeExperiment, TIncludeToolCalls>,
-): Promise<Array<EventBatchIOResult<TIncludeExperiment, TIncludeToolCalls>>> {
+  params: GetEventBatchIOParams<
+    TIncludeExperiment,
+    TIncludeToolCalls,
+    TIncludeSkills
+  >,
+): Promise<
+  Array<
+    EventBatchIOResult<TIncludeExperiment, TIncludeToolCalls, TIncludeSkills>
+  >
+> {
   return getObservationsBatchIOFromEventsTable({
     projectId: params.projectId,
     observations: params.observations,
     minStartTime: params.minStartTime,
     maxStartTime: params.maxStartTime,
     truncated: params.truncated,
+    ioCharLimit: params.ioCharLimit,
+    sessionId: params.sessionId,
     includeExperimentFields: params.includeExperimentFields,
     includeToolCallFields: params.includeToolCallFields,
+    includeSkillFields: params.includeSkillFields,
   });
 }

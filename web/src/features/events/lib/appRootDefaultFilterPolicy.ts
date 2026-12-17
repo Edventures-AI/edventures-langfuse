@@ -1,6 +1,4 @@
 import type { FilterState } from "@langfuse/shared";
-import { sdkVersionNeedsRefresh } from "@/src/features/sdk-version/lib/sdkVersionCapabilities";
-
 const URL_STATE_PARAMS = ["filter", "search", "searchType", "orderBy"];
 
 export const APP_ROOT_OBSERVATION_FILTER = {
@@ -31,38 +29,35 @@ export const urlOwnsEventsTableState = (
 export const storedViewOwnsEventsTableState = (value: string | null) =>
   Boolean(value) && value !== "null";
 
-export const shouldQuerySdkVersion = (params: {
+export const isAppRootDefaultEligible = (params: {
   enabled: boolean;
-  routerReady: boolean;
+  appRootSupported: boolean;
   sdkCheckedAt: string | null;
-  dismissed: boolean;
-  now: number;
-}) =>
-  params.enabled &&
-  params.routerReady &&
-  !params.dismissed &&
-  sdkVersionNeedsRefresh(params.sdkCheckedAt, params.now);
+  preference: string | null;
+}) => {
+  const sdkCheckCached = Number.isFinite(Date.parse(params.sdkCheckedAt ?? ""));
+  return (
+    params.enabled &&
+    params.appRootSupported &&
+    sdkCheckCached &&
+    params.preference !== "suppressed"
+  );
+};
 
 export const getAppRootDefaultPolicy = (params: {
   enabled: boolean;
   routerReady: boolean;
   appRootSupported: boolean;
   sdkCheckedAt: string | null;
-  sdkCheckSettled: boolean;
   preference: string | null;
   defaultViewSettled: boolean;
   savedViewOwnsState: boolean;
   dismissed: boolean;
   now: number;
 }) => {
-  const sdkCheckCached = Number.isFinite(Date.parse(params.sdkCheckedAt ?? ""));
-  const capabilitySupported =
-    params.appRootSupported && (sdkCheckCached || params.sdkCheckSettled);
   const shouldApplyFilter =
-    params.enabled &&
+    isAppRootDefaultEligible(params) &&
     params.routerReady &&
-    capabilitySupported &&
-    params.preference !== "suppressed" &&
     params.defaultViewSettled &&
     !params.savedViewOwnsState &&
     !params.dismissed;
@@ -70,28 +65,28 @@ export const getAppRootDefaultPolicy = (params: {
   return {
     shouldApplyFilter,
     shouldPersistAuto: shouldApplyFilter && params.preference === null,
-    shouldPersistSdkVersion:
-      shouldQuerySdkVersion(params) && params.sdkCheckSettled,
   };
 };
 
-export const hasEnabledAppRootFilter = (filters: FilterState) =>
-  filters.some(
-    (filter) =>
-      filter.column === APP_ROOT_OBSERVATION_FILTER.column &&
-      filter.type === "boolean" &&
-      filter.operator === "=" &&
-      filter.value === true,
+const hasEnabledAppRootFilter = (filters: FilterState) => {
+  const rootFilters = filters.filter(
+    (filter) => filter.column === APP_ROOT_OBSERVATION_FILTER.column,
   );
+  if (rootFilters.length !== 1) return false;
+  const [filter] = rootFilters;
+  return (
+    filter.type === "boolean" &&
+    filter.operator === "=" &&
+    filter.value === true
+  );
+};
 
-export const removeAppRootDefaultFilter = (filters: FilterState) =>
-  filters.filter(
-    (filter) =>
-      filter.column !== APP_ROOT_OBSERVATION_FILTER.column ||
-      filter.type !== "boolean" ||
-      filter.operator !== "=" ||
-      filter.value !== true,
+export const removeAppRootDefaultFilter = (filters: FilterState) => {
+  if (!hasEnabledAppRootFilter(filters)) return filters;
+  return filters.filter(
+    (filter) => filter.column !== APP_ROOT_OBSERVATION_FILTER.column,
   );
+};
 
 export const getAppRootSavedViewComparisonFilters = (
   filters: FilterState,

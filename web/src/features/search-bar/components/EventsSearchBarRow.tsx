@@ -16,47 +16,104 @@
 import * as React from "react";
 
 import { type FilterState } from "@langfuse/shared";
-import { useLangfuseCloudRegion } from "@/src/features/organizations/hooks";
 import { useQueryProject } from "@/src/features/projects/hooks";
+import { cn } from "@/src/utils/tailwind";
 import type {
   ObservedOptions,
   ObservedScoreNames,
 } from "@/src/features/search-bar/lib/observed-options";
-import { AI_GROUNDING_COLUMNS } from "@/src/features/search-bar/lib/ai-context";
+import { aiContextObservedOptionsKeys } from "@/src/features/search-bar/lib/ai-context";
+import {
+  EVENTS_FIELD_REGISTRY,
+  type FieldRegistry,
+} from "@/src/features/search-bar/lib/fields";
 import { ComposerWithPreview } from "@/src/features/search-bar/components/ComposerWithPreview";
+import { type QueryInput } from "@/src/components/design-system/fields/QueryInput/QueryInput";
 import { SearchBarAiPrompt } from "@/src/features/search-bar/components/SearchBarAiPrompt";
+import { HiddenFiltersHint } from "@/src/features/search-bar/components/HiddenFiltersHint";
 import { SearchBarStoreProvider } from "@/src/features/search-bar/store/SearchBarStoreProvider";
 import type { SearchBarStore } from "@/src/features/search-bar/store/searchBarStore";
-import type { SearchCommitTrigger } from "@/src/features/search-bar/hooks/useEventsSearchBar";
+import type { SearchCommit } from "@/src/features/search-bar/hooks/useEventsSearchBar";
+import type { QueryPresetSection } from "@/src/features/search-bar/lib/completions";
+import type { ManagedEnvironmentPolicyConfig } from "@/src/features/filters/lib/managedEnvironmentPolicy";
+import type { FilterNode } from "@/src/features/search-bar/lib/ast";
 
-export function EventsSearchBarRow({
+type EventsSearchBarRowProps = Omit<
+  React.ComponentProps<typeof EventsSearchBarRowContent>,
+  "aiFeaturesEnabled"
+>;
+
+export function EventsSearchBarRow(props: EventsSearchBarRowProps) {
+  const registry = props.registry ?? EVENTS_FIELD_REGISTRY;
+  return props.projectId && registry.aiFilterPrompt ? (
+    <ProjectSearchBarRow {...props} />
+  ) : (
+    <EventsSearchBarRowContent {...props} aiFeaturesEnabled={false} />
+  );
+}
+
+function ProjectSearchBarRow(props: EventsSearchBarRowProps) {
+  const { organization } = useQueryProject();
+  return (
+    <EventsSearchBarRowContent
+      {...props}
+      aiFeaturesEnabled={Boolean(organization?.aiFeaturesEnabled)}
+    />
+  );
+}
+
+function EventsSearchBarRowContent({
+  inputId,
+  aiFeaturesEnabled,
   projectId,
   tableName,
+  isV4 = true,
   store,
   commit,
+  hiddenFilters,
   observed,
+  managedEnvironmentPolicy,
   erroredColumns,
   fieldReason,
+  valueWarnings,
   freeTextReason,
   onApplyFilters,
   onRequestColumns,
+  presetSections,
+  onQueryPresetPick,
   aiDataContext,
   aiScoreNames,
+  registry = EVENTS_FIELD_REGISTRY,
+  size = "default",
+  spacing = "table",
 }: {
-  projectId: string;
+  aiFeaturesEnabled: boolean;
+  inputId?: string;
+  spacing?: "table" | "page" | "flush";
+  projectId?: string;
   /** Table this bar filters — threaded to AI-prompt analytics (LFE-10781). */
   tableName: string;
+  isV4?: boolean;
   store: SearchBarStore;
-  commit: (trigger?: SearchCommitTrigger) => string | null;
+  commit: SearchCommit;
+  /** Applied filters the bar cannot show (`useEventsSearchBar().hiddenFilters`). */
+  hiddenFilters: FilterState;
   observed: ObservedOptions | undefined;
+  managedEnvironmentPolicy?: ManagedEnvironmentPolicyConfig;
   /** Columns whose lazy fetch terminally errored — value-stage loading settles to
    *  empty (per column) instead of pinning, matching the sidebar's settled-error
    *  state, without blocking other columns. */
   erroredColumns?: ReadonlySet<string>;
+  valueWarnings?: React.ComponentProps<
+    typeof ComposerWithPreview
+  >["valueWarnings"];
   /** Given a filter token's field, the reason it is not applied on the current
    *  surface (e.g. the chart view can't filter on it) — dims the pill + hover.
    *  Undefined leaves all filters active. */
-  fieldReason?: (field: string) => string | null;
+  fieldReason?: (
+    field: string,
+    filter?: Pick<FilterNode, "op" | "quoted" | "values">,
+  ) => string | null;
   /** Reason free-text tokens are not applied on the current surface, or null. */
   freeTextReason?: string | null;
   /**
@@ -68,54 +125,108 @@ export function EventsSearchBarRow({
   /**
    * Lazy filter-options: widen the requested column set on demand. Threaded to
    * the composer (request a field's values when typed) and fired on Ask AI open
-   * (request the grounding columns so the prompt sees real values).
+   * (request the observed-options keys so the prompt sees real values).
    */
   onRequestColumns?: (columns: readonly string[]) => void;
+  /** Complete queries supplied by the host view. */
+  presetSections?: QueryPresetSection[];
+  onQueryPresetPick?: (presetId: string) => void;
   /** Project data context (observed values + metadata keys + result count) for
    *  the AI prompt — built by EventsTable from filterOptions + visible rows. */
   aiDataContext?: string;
   /** Observed score names by column type, for the server's score-name
    *  validation of the generated filters (undefined sets are not enforced). */
   aiScoreNames?: ObservedScoreNames;
+  /** The view-specific grammar and filter contract. */
+  registry?: FieldRegistry;
+  /** `large` on full-page lists; embedded toolbars keep the default. */
+  size?: React.ComponentProps<typeof QueryInput>["size"];
 }) {
   const [aiOpen, setAiOpen] = React.useState(false);
-  const { isLangfuseCloud } = useLangfuseCloudRegion();
-  const { organization } = useQueryProject();
-  // Mirror the legacy wand gate: Cloud + org-level AI features. The server
+  // Mirror the legacy wand gate: org-level AI features. The server
   // enforces it too, so this only governs whether the affordance is offered.
+  // Org entitlement AND a prompt written for this view — see
+  // FieldRegistry.aiFilterPrompt. Without the second half a new surface silently
+  // inherits the events prompt.
+  const aiRegistryId =
+    registry.id === "events" ||
+    registry.id === "evaluationRules" ||
+    registry.id === "evaluatorSamples" ||
+    registry.id === "ruleSamples" ||
+    registry.id === "sessions" ||
+    registry.id === "scores" ||
+    registry.id === "experiments" ||
+    registry.id === "users"
+      ? registry.id
+      : undefined;
   const aiAvailable =
-    isLangfuseCloud && Boolean(organization?.aiFeaturesEnabled);
+    Boolean(projectId && aiRegistryId && aiFeaturesEnabled) &&
+    registry.aiFilterPrompt;
 
   const activateAi = React.useCallback(() => {
     // Ground the model on real project values: lazily request the AI columns so
     // they are loaded by the time the user submits a prompt.
-    onRequestColumns?.(AI_GROUNDING_COLUMNS);
+    onRequestColumns?.(aiContextObservedOptionsKeys(registry));
     setAiOpen(true);
-  }, [onRequestColumns]);
+  }, [onRequestColumns, registry]);
 
   return (
-    <div className="min-w-0 px-2 pt-2 pb-1">
-      {aiOpen && aiAvailable ? (
+    <div
+      className={cn(
+        "min-w-0",
+        spacing === "table" && "px-2 pt-2 pb-1",
+        spacing === "page" && "px-3 pt-2 pb-1",
+        spacing === "flush" && "p-0",
+      )}
+    >
+      {aiOpen && aiAvailable && aiRegistryId && projectId ? (
         <SearchBarAiPrompt
+          key={`${projectId}:${tableName}:${registry.id}`}
           projectId={projectId}
           tableName={tableName}
+          isV4={isV4}
           store={store}
           dataContext={aiDataContext}
           scoreNames={aiScoreNames}
+          registryId={aiRegistryId}
+          registry={registry}
+          size={size}
           onApply={onApplyFilters}
           onExit={() => setAiOpen(false)}
         />
       ) : (
         <SearchBarStoreProvider store={store} commit={commit}>
-          <ComposerWithPreview
-            projectId={projectId}
-            observed={observed}
-            erroredColumns={erroredColumns}
-            fieldReason={fieldReason}
-            freeTextReason={freeTextReason}
-            onActivateAi={aiAvailable ? activateAi : undefined}
-            onRequestColumns={onRequestColumns}
-          />
+          <div className="flex min-w-0 items-start gap-2">
+            <div className="min-w-0 flex-1">
+              <ComposerWithPreview
+                inputId={inputId}
+                projectId={projectId}
+                observed={observed}
+                managedEnvironmentPolicy={managedEnvironmentPolicy}
+                erroredColumns={erroredColumns}
+                fieldReason={fieldReason}
+                valueWarnings={valueWarnings}
+                freeTextReason={freeTextReason}
+                onActivateAi={aiAvailable ? activateAi : undefined}
+                onRequestColumns={onRequestColumns}
+                presetSections={presetSections}
+                onQueryPresetPick={onQueryPresetPick}
+                registry={registry}
+                size={size}
+              />
+            </div>
+            {hiddenFilters.length > 0 && (
+              // Centred on the bar's first line, whose height follows `size`.
+              <div
+                className={cn(
+                  "flex shrink-0 items-center",
+                  size === "large" ? "h-9" : "h-8",
+                )}
+              >
+                <HiddenFiltersHint filters={hiddenFilters} />
+              </div>
+            )}
+          </div>
         </SearchBarStoreProvider>
       )}
     </div>

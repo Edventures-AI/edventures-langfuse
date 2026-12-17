@@ -16,16 +16,29 @@ import {
   createScoresCh,
   createTraceScore,
   queryClickhouse,
+  toClickhouseDateTime,
+  traceException,
 } from "@langfuse/shared/src/server";
+import { isEnterpriseLicenseAvailable } from "@langfuse/shared/src/server/ee/licenseCheck";
 import { prisma } from "@langfuse/shared/src/db";
 import { env } from "../env";
 
+vi.mock("@langfuse/shared/src/server/ee/licenseCheck", () => ({
+  isEnterpriseLicenseAvailable: vi.fn(() => true),
+}));
+
 const integrationHooks = vi.hoisted(() => ({
   failExactEnrichmentForProjectId: null as string | null,
+  failExactEnrichmentOnReadOnly: true,
   omitExactEnrichmentForProjectId: null as string | null,
   failCandidateStreamAfterFirstRow: false,
   activeCandidateStreams: 0,
   candidateHttpTimeouts: [] as Array<{ send: number; receive: number }>,
+  candidateQueries: [] as Array<{
+    query: string;
+    params: Record<string, unknown> | undefined;
+  }>,
+  deleteQueries: [] as Array<{ query: string }>,
   exactEnrichmentRequests: [] as Array<{
     projectIds: string[];
     preferredClickhouseService: string | undefined;
@@ -41,6 +54,16 @@ vi.mock("@langfuse/shared/src/server", async (importOriginal) => {
 
   return {
     ...actual,
+    commandClickhouse: async (
+      opts: Parameters<typeof actual.commandClickhouse>[0],
+    ) => {
+      if (opts.query.startsWith("DELETE FROM")) {
+        integrationHooks.deleteQueries.push({
+          query: opts.query,
+        });
+      }
+      return actual.commandClickhouse(opts);
+    },
     queryClickhouse: async <T>(
       opts: Parameters<typeof actual.queryClickhouse>[0],
     ) => {
@@ -61,7 +84,9 @@ vi.mock("@langfuse/shared/src/server", async (importOriginal) => {
         Array.isArray(candidateProjectIds) &&
         candidateProjectIds.includes(
           integrationHooks.failExactEnrichmentForProjectId,
-        )
+        ) &&
+        (opts.preferredClickhouseService === undefined ||
+          integrationHooks.failExactEnrichmentOnReadOnly)
       ) {
         throw new Error("forced exact enrichment failure");
       }
@@ -78,6 +103,10 @@ vi.mock("@langfuse/shared/src/server", async (importOriginal) => {
       opts: Parameters<typeof actual.queryClickhouseStream>[0],
     ): AsyncGenerator<T> {
       if (opts.query.includes("SELECT DISTINCT project_id")) {
+        integrationHooks.candidateQueries.push({
+          query: opts.query,
+          params: opts.params,
+        });
         integrationHooks.candidateHttpTimeouts.push({
           send: Number(
             opts.clickhouseConfigs?.clickhouse_settings?.http_send_timeout,
@@ -107,6 +136,7 @@ vi.mock("@langfuse/shared/src/server", async (importOriginal) => {
       integrationHooks.incrementCalls.push([args[0], args[1]]);
       return actual.recordIncrement(...args);
     },
+    traceException: vi.fn(actual.traceException),
   };
 });
 
@@ -162,8 +192,8 @@ async function insertRetentionTestRows(
     format: "JSONEachRow",
     values: rows.map((row) => ({
       project_id: row.projectId,
-      start_time: row.startTime,
-      event_ts: Date.now(),
+      start_time: toClickhouseDateTime(row.startTime),
+      event_ts: toClickhouseDateTime(),
     })),
   });
 }
@@ -201,6 +231,13 @@ function getLastGaugeValue(stat: string): number {
 }
 
 describe("BatchDataRetentionCleaner", () => {
+  beforeEach(() => {
+    // Retention only runs under an enterprise license. Pin that here rather
+    // than inheriting it from the ambient env, so the suite does not depend on
+    // which .env example the run happens to have loaded.
+    vi.mocked(isEnterpriseLicenseAvailable).mockReturnValue(true);
+  });
+
   describe("processBatch - traces", () => {
     const TABLE = "traces" as const;
 
@@ -233,6 +270,36 @@ describe("BatchDataRetentionCleaner", () => {
 
       // Verify trace was deleted (10 days > 7 days retention)
       expect(await getClickhouseCount(TABLE, projectId)).toBe(0);
+    });
+
+    it("should NOT delete traces when no enterprise license is available", async () => {
+      const now = Date.now();
+      const tenDaysAgo = now - 10 * 24 * 60 * 60 * 1000;
+
+      const { projectId } = await createOrgProjectAndApiKey();
+      await prisma.project.update({
+        where: { id: projectId },
+        data: { retentionDays: 7 },
+      });
+
+      await createTracesCh([
+        createTrace({
+          id: randomUUID(),
+          project_id: projectId,
+          timestamp: tenDaysAgo,
+        }),
+      ]);
+
+      expect(await getClickhouseCount(TABLE, projectId)).toBe(1);
+
+      // Simulate a self-hosted deployment whose license key was removed.
+      vi.mocked(isEnterpriseLicenseAvailable).mockReturnValue(false);
+      const cleaner = new BatchDataRetentionCleaner(TABLE);
+      await cleaner.processBatch();
+
+      // Retention is an enterprise entitlement, so the stored policy must stop
+      // being applied once the instance can no longer configure it.
+      expect(await getClickhouseCount(TABLE, projectId)).toBe(1);
     });
 
     it("should NOT delete traces within retention period", async () => {
@@ -484,6 +551,68 @@ describe("BatchDataRetentionCleaner", () => {
     });
   });
 
+  describe("processBatch - Topics results", () => {
+    it.each([
+      "topic_facet_summaries",
+      "topic_assignments",
+      "topic_assignments_by_trace",
+    ] as const)(
+      "should delete %s older than project retention by unit_start_time",
+      async (table) => {
+        const now = Date.now();
+        const { projectId } = await createOrgProjectAndApiKey();
+        await prisma.project.update({
+          where: { id: projectId },
+          data: { retentionDays: 7 },
+        });
+        const oldTraceId = randomUUID();
+        const recentTraceId = randomUUID();
+        const sources = [
+          { traceId: oldTraceId, unitStartTime: now - 10 * 86_400_000 },
+          { traceId: recentTraceId, unitStartTime: now - 86_400_000 },
+        ].map(({ traceId, unitStartTime }) => ({
+          project_id: projectId,
+          facet_id: "intent",
+          facet_version: 1,
+          trace_id: traceId,
+          environment: "default",
+          unit_start_time: toClickhouseDateTime(unitStartTime),
+          created_at: toClickhouseDateTime(now),
+        }));
+        await Promise.all([
+          clickhouseClient().insert({
+            table: "topic_facet_summaries",
+            format: "JSONEachRow",
+            values: sources.map((source) => ({
+              ...source,
+              processing_state: "complete",
+              summary: "A trace summary.",
+            })),
+          }),
+          // Also fills topic_assignments_by_trace through its materialized view.
+          clickhouseClient().insert({
+            table: "topic_assignments",
+            format: "JSONEachRow",
+            values: sources.map((source) => ({
+              ...source,
+              clustering_run_id: "run",
+              summary_processed_at: toClickhouseDateTime(now),
+              origin: "online",
+            })),
+          }),
+        ]);
+
+        await new BatchDataRetentionCleaner(table).processBatch();
+
+        const rows = await queryClickhouse<{ trace_id: string }>({
+          query: `SELECT trace_id FROM ${table} WHERE project_id = {projectId: String}`,
+          params: { projectId },
+        });
+        expect(rows.map((row) => row.trace_id)).toEqual([recentTraceId]);
+      },
+    );
+  });
+
   describe("candidate discovery and enrichment", () => {
     const timestampColumns = TIMESTAMP_COLUMN_MAP as Record<string, string>;
     let tableName: string;
@@ -499,13 +628,17 @@ describe("BatchDataRetentionCleaner", () => {
         env.LANGFUSE_BATCH_DATA_RETENTION_CLEANER_PROJECT_LIMIT;
       timestampColumns[tableName] = "start_time";
       integrationHooks.failExactEnrichmentForProjectId = null;
+      integrationHooks.failExactEnrichmentOnReadOnly = true;
       integrationHooks.omitExactEnrichmentForProjectId = null;
       integrationHooks.failCandidateStreamAfterFirstRow = false;
       integrationHooks.activeCandidateStreams = 0;
       integrationHooks.candidateHttpTimeouts = [];
+      integrationHooks.candidateQueries = [];
+      integrationHooks.deleteQueries = [];
       integrationHooks.exactEnrichmentRequests = [];
       integrationHooks.gaugeCalls = [];
       integrationHooks.incrementCalls = [];
+      vi.mocked(traceException).mockClear();
       await createRetentionTestTable(tableName);
     });
 
@@ -515,6 +648,206 @@ describe("BatchDataRetentionCleaner", () => {
         originalProjectLimit;
       delete timestampColumns[tableName];
       await commandClickhouse({ query: `DROP TABLE IF EXISTS ${tableName}` });
+    });
+
+    it("resets gauges when it does not acquire the lock", async () => {
+      const cleaner = new BatchDataRetentionCleaner(table);
+      (
+        cleaner as unknown as {
+          lock: { acquire: () => Promise<"held_by_other"> };
+        }
+      ).lock.acquire = async () => "held_by_other";
+
+      await cleaner.processBatch();
+
+      expect(integrationHooks.gaugeCalls).toEqual([
+        ["langfuse.batch_data_retention_cleaner.pending_projects", 0],
+        ["langfuse.batch_data_retention_cleaner.seconds_past_cutoff", 0],
+      ]);
+    });
+
+    it("discovers separate cutoffs while preserving deletion boundaries", async () => {
+      const cutoff = new Date("2026-01-15T12:34:56.123Z");
+      const projectIds = [
+        "project-'quoted\\id",
+        "same-cutoff",
+        "next-millisecond",
+      ];
+      const projects = projectIds.map((projectId, index) => ({
+        projectId,
+        retentionDays: 7,
+        cutoffDate: new Date(cutoff.getTime() + (index === 2 ? 1 : 0)),
+      }));
+      await insertRetentionTestRows(tableName, [
+        { projectId: projectIds[0]!, startTime: cutoff.getTime() - 1 },
+        { projectId: projectIds[0]!, startTime: cutoff.getTime() },
+        { projectId: projectIds[0]!, startTime: cutoff.getTime() + 1 },
+        { projectId: projectIds[1]!, startTime: cutoff.getTime() },
+        { projectId: projectIds[2]!, startTime: cutoff.getTime() },
+        { projectId: projectIds[2]!, startTime: cutoff.getTime() + 1 },
+        { projectId: "outside-chunk", startTime: cutoff.getTime() - 1 },
+      ]);
+
+      const cleaner = new BatchDataRetentionCleaner(table) as unknown as {
+        lock: { extend: () => Promise<boolean> };
+        findExpiredProjectCandidates: (
+          timestampColumn: string,
+          chunk: { projects: typeof projects; cutoff: string },
+        ) => Promise<{ candidates: typeof projects; complete: boolean }>;
+        executeBatchDelete: (
+          timestampColumn: string,
+          workloads: Array<
+            (typeof projects)[number] & {
+              rowCount: null;
+              secondsPastCutoff: null;
+            }
+          >,
+        ) => Promise<void>;
+      };
+      cleaner.lock.extend = async () => true;
+      const results = [];
+      for (const chunk of [
+        {
+          projects: projects.slice(0, 2),
+          cutoff: "2026-01-15 12:34:56.123",
+        },
+        {
+          projects: projects.slice(2),
+          cutoff: "2026-01-15 12:34:56.124",
+        },
+      ]) {
+        results.push(
+          await cleaner.findExpiredProjectCandidates("start_time", chunk),
+        );
+      }
+      const candidates = results.flatMap((result) => result.candidates);
+
+      expect(results.every((result) => result.complete)).toBe(true);
+      expect(candidates.map((project) => project.projectId).sort()).toEqual(
+        [projectIds[0], projectIds[2]].sort(),
+      );
+      expect(
+        integrationHooks.candidateQueries.map(({ params }) => params),
+      ).toEqual([
+        {
+          discoveryProjectIds: [projectIds[0], projectIds[1]],
+          discoveryCutoff: "2026-01-15 12:34:56.123",
+          candidateLimit: 2,
+        },
+        {
+          discoveryProjectIds: [projectIds[2]],
+          discoveryCutoff: "2026-01-15 12:34:56.124",
+          candidateLimit: 1,
+        },
+      ]);
+      for (const { query } of integrationHooks.candidateQueries) {
+        expect(query.match(/project_id IN/g)).toHaveLength(1);
+        expect(query).not.toContain(projectIds[0]);
+      }
+
+      await cleaner.executeBatchDelete(
+        "start_time",
+        candidates.map((candidate) => ({
+          ...candidate,
+          rowCount: null,
+          secondsPastCutoff: null,
+        })),
+      );
+      const deletion = integrationHooks.deleteQueries[0]!;
+      expect(deletion.query).not.toContain("project_id IN");
+      expect(deletion.query.match(/project_id =/g)).toHaveLength(2);
+      const remainingRows = await queryClickhouse<{
+        project_id: string;
+        timestamp: string;
+      }>({
+        query: `
+          SELECT project_id, toUnixTimestamp64Milli(start_time) AS timestamp
+          FROM ${tableName}
+          ORDER BY project_id, start_time
+        `,
+      });
+      expect(
+        remainingRows.map((row) => [row.project_id, Number(row.timestamp)]),
+      ).toEqual([
+        [projectIds[2], cutoff.getTime() + 1],
+        ["outside-chunk", cutoff.getTime() - 1],
+        [projectIds[0], cutoff.getTime()],
+        [projectIds[0], cutoff.getTime() + 1],
+        [projectIds[1], cutoff.getTime()],
+      ]);
+    });
+
+    it("batches the full project list by cutoff without losing projects at chunk boundaries", async () => {
+      const projectIds = await createProjectsWithRetention(5);
+      await prisma.project.updateMany({
+        where: { id: { in: [projectIds[1]!, projectIds[3]!] } },
+        data: { retentionDays: 30 },
+      });
+      const projects = await prisma.project.findMany({
+        where: { id: { in: projectIds } },
+      });
+      projects.sort(
+        (left, right) =>
+          projectIds.indexOf(left.id) - projectIds.indexOf(right.id),
+      );
+      const findProjects = vi
+        .spyOn(prisma.project, "findMany")
+        .mockResolvedValueOnce(projects);
+      const now = new Date("2026-10-21T12:34:56.123Z");
+      const cutoffs = projects.map(
+        (project) => now.getTime() - project.retentionDays! * 86_400_000,
+      );
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(now);
+
+      try {
+        await insertRetentionTestRows(
+          tableName,
+          projectIds.flatMap((projectId, index) => [
+            { projectId, startTime: cutoffs[index]! - 1 },
+            { projectId, startTime: cutoffs[index]! },
+          ]),
+        );
+        env.LANGFUSE_BATCH_DATA_RETENTION_CLEANER_CHUNK_SIZE = 2;
+
+        await new BatchDataRetentionCleaner(table).processBatch();
+
+        expect(
+          integrationHooks.candidateQueries.map(
+            ({ params }) => params?.discoveryProjectIds,
+          ),
+        ).toEqual([
+          [projectIds[0], projectIds[2]],
+          [projectIds[4]],
+          [projectIds[1], projectIds[3]],
+        ]);
+        for (const { query, params } of integrationHooks.candidateQueries) {
+          expect(query.match(/project_id IN/g)).toHaveLength(1);
+          const ids = params!.discoveryProjectIds as string[];
+          expect(params!.candidateLimit).toBe(ids.length);
+          expect(params!.discoveryCutoff).toBe(
+            toClickhouseDateTime(cutoffs[projectIds.indexOf(ids[0]!)]!),
+          );
+        }
+        const remaining = await queryClickhouse<{
+          project_id: string;
+          timestamp: string;
+        }>({
+          query: `SELECT project_id, toUnixTimestamp64Milli(start_time) AS timestamp FROM ${tableName}`,
+        });
+        expect(
+          remaining
+            .map((row) => [row.project_id, Number(row.timestamp)])
+            .sort(),
+        ).toEqual(
+          projectIds
+            .map((projectId, index) => [projectId, cutoffs[index]])
+            .sort(),
+        );
+      } finally {
+        findProjects.mockRestore();
+        vi.useRealTimers();
+      }
     });
 
     it("prioritizes lag, breaks ties by total rows, and reports maximum lag", async () => {
@@ -570,7 +903,45 @@ describe("BatchDataRetentionCleaner", () => {
         getLastGaugeValue(
           "langfuse.batch_data_retention_cleaner.pending_projects",
         ),
-      ).toBe(3);
+      ).toBe(2);
+
+      const lagValue = getLastGaugeValue(
+        "langfuse.batch_data_retention_cleaner.seconds_past_cutoff",
+      );
+      expect(lagValue).toBeGreaterThan(2 * (dayMs / 1000));
+      expect(lagValue).toBeLessThan(4 * (dayMs / 1000));
+      expect(integrationHooks.gaugeCalls).toHaveLength(2);
+    });
+
+    it("reports the backlog remaining after a successful batch", async () => {
+      const [mostLateProjectId, nextLateProjectId] =
+        await createProjectsWithRetention(2);
+      const dayMs = 24 * 60 * 60 * 1000;
+      await insertRetentionTestRows(tableName, [
+        {
+          projectId: mostLateProjectId!,
+          startTime: Date.now() - 12 * dayMs,
+        },
+        {
+          projectId: nextLateProjectId!,
+          startTime: Date.now() - 10 * dayMs,
+        },
+      ]);
+      env.LANGFUSE_BATCH_DATA_RETENTION_CLEANER_PROJECT_LIMIT = 1;
+
+      await new BatchDataRetentionCleaner(table).processBatch();
+
+      expect(
+        await getRetentionTestProjectCount(tableName, mostLateProjectId!),
+      ).toBe(0);
+      expect(
+        await getRetentionTestProjectCount(tableName, nextLateProjectId!),
+      ).toBe(1);
+      expect(
+        getLastGaugeValue(
+          "langfuse.batch_data_retention_cleaner.pending_projects",
+        ),
+      ).toBe(1);
 
       const lagValue = getLastGaugeValue(
         "langfuse.batch_data_retention_cleaner.seconds_past_cutoff",
@@ -593,7 +964,9 @@ describe("BatchDataRetentionCleaner", () => {
       const extend = vi.fn(async () => {
         const isCandidateStreamActive =
           integrationHooks.activeCandidateStreams > 0;
-        extendedDuringCandidateStream ||= isCandidateStreamActive;
+        if (isCandidateStreamActive) {
+          extendedDuringCandidateStream = true;
+        }
         return isCandidateStreamActive;
       });
       (
@@ -606,6 +979,16 @@ describe("BatchDataRetentionCleaner", () => {
 
       expect(extendedDuringCandidateStream).toBe(true);
       expect(await getRetentionTestRowCount(tableName)).toBe(1);
+      expect(
+        getLastGaugeValue(
+          "langfuse.batch_data_retention_cleaner.pending_projects",
+        ),
+      ).toBe(1);
+      expect(
+        getLastGaugeValue(
+          "langfuse.batch_data_retention_cleaner.seconds_past_cutoff",
+        ),
+      ).toBeGreaterThan(2 * 24 * 60 * 60);
       expect(integrationHooks.incrementCalls).toContainEqual([
         "langfuse.batch_data_retention_cleaner.delete_failures",
         1,
@@ -629,11 +1012,7 @@ describe("BatchDataRetentionCleaner", () => {
         "langfuse.batch_data_retention_cleaner.candidate_query_failures",
         1,
       ]);
-      expect(
-        getLastGaugeValue(
-          "langfuse.batch_data_retention_cleaner.seconds_past_cutoff",
-        ),
-      ).toBe(0);
+      expect(integrationHooks.gaugeCalls).toEqual([]);
     });
 
     it("continues other chunks after one enrichment exhausts its retry", async () => {
@@ -682,9 +1061,47 @@ describe("BatchDataRetentionCleaner", () => {
       ).toHaveLength(1);
       expect(
         getLastGaugeValue(
-          "langfuse.batch_data_retention_cleaner.seconds_past_cutoff",
+          "langfuse.batch_data_retention_cleaner.pending_projects",
         ),
       ).toBe(0);
+      expect(
+        integrationHooks.gaugeCalls.some(
+          ([name]) =>
+            name ===
+            "langfuse.batch_data_retention_cleaner.seconds_past_cutoff",
+        ),
+      ).toBe(false);
+    });
+
+    it("traces recovered enrichment without failing the runner outcome", async () => {
+      const [projectId] = await createProjectsWithRetention(1);
+      await insertRetentionTestRows(tableName, [
+        {
+          projectId: projectId!,
+          startTime: Date.now() - 10 * 24 * 60 * 60 * 1000,
+        },
+      ]);
+      integrationHooks.failExactEnrichmentForProjectId = projectId!;
+      integrationHooks.failExactEnrichmentOnReadOnly = false;
+
+      const cleaner = new BatchDataRetentionCleaner(table);
+      const markRunFailed = vi.spyOn(
+        cleaner as unknown as {
+          markRunFailed(error: unknown): void;
+        },
+        "markRunFailed",
+      );
+
+      await cleaner.processBatch();
+
+      expect(
+        integrationHooks.exactEnrichmentRequests.map(
+          (request) => request.preferredClickhouseService,
+        ),
+      ).toEqual([undefined, "ReadOnly"]);
+      expect(await getRetentionTestRowCount(tableName)).toBe(0);
+      expect(traceException).toHaveBeenCalledTimes(1);
+      expect(markRunFailed).not.toHaveBeenCalled();
     });
 
     it("keeps sibling enrichment when a candidate disappears", async () => {
@@ -714,9 +1131,14 @@ describe("BatchDataRetentionCleaner", () => {
       ).toBe(false);
       expect(
         getLastGaugeValue(
+          "langfuse.batch_data_retention_cleaner.pending_projects",
+        ),
+      ).toBe(0);
+      expect(
+        getLastGaugeValue(
           "langfuse.batch_data_retention_cleaner.seconds_past_cutoff",
         ),
-      ).toBeGreaterThan(2 * (dayMs / 1000));
+      ).toBe(0);
     });
   });
 });

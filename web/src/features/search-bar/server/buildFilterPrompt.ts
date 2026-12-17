@@ -17,7 +17,18 @@
 // `../lib/filter-state-to-query.ts` (the reverse direction), so the two cannot
 // diverge.
 
-import { FIELDS, SCORE_COLUMNS, type FieldDef } from "../lib/fields";
+import {
+  EVENTS_FIELD_REGISTRY,
+  SCORE_COLUMNS,
+  type FieldDef,
+  type FieldRegistry,
+} from "../lib/fields";
+
+// A catalog line rather than prompt prose, so the managed prompt gets it
+// through `{{catalog}}` too. It restates the bar grammar: comparisons on
+// metadata are numeric, and `:=` is numeric only for an unquoted value that
+// `metadataNumberLiteral` accepts; every other `:=` value is text.
+const NUMERIC_METADATA_CATALOG_LINE = `- metadata.<key> (numeric): a metadata value compared as a number; matches stored "2" and "2.0" alike. Emit as {"type":"numberObject","column":"metadata","key":"<key>","operator":"=" | ">" | "<" | ">=" | "<=","value":<number>} when the request compares a metadata key with a number, and for every current metadata comparison (metadata.k:>2, metadata.k:<=1.5). Use "=" only with a plain decimal of at most 15 significant digits, without a leading zero, "+", exponent or bare point (2, -1.5, 0.25). A current equality is numeric only when its value is such a plain decimal and unquoted (metadata.k:=2). Every other equality is exact text, quoted (metadata.k:="2") or not (metadata.k:=007, metadata.k:=1e3, metadata.k:=1234567890123456789): keep it as type "stringObject" with operator "=" and a string value.`;
 
 /** The flat-FilterState `type`, operators, and value shape a field lowers to. */
 type FilterSpec = {
@@ -26,6 +37,7 @@ type FilterSpec = {
   value: string;
 };
 
+/** @internal */
 export function specForField(field: FieldDef): FilterSpec {
   switch (field.kind) {
     case "number":
@@ -80,43 +92,97 @@ function fieldCatalogLine(field: FieldDef): string {
 }
 
 /**
- * Build the full system prompt. `currentDatetime` anchors relative time
- * expressions ("today", "last 24h") to the request time. `currentQuery`, when
- * present, is the user's existing filters (in this same syntax) so the model
- * REFINES them and returns the complete updated set.
+ * The column catalog block: one line per registry field with its id,
+ * aliases, unit, description, and the exact type/operators/value shape it
+ * lowers to, plus the numeric metadata shape on registries with
+ * `numericMetadata`. Registry-derived so it can never drift from the grammar.
+ *
+ * Shared by the code-built system prompt (`buildFilterSystemPrompt`) AND the
+ * managed-prompt compile path (`{{catalog}}` in the Langfuse-hosted prompt)
+ * — both must see the identical catalog text.
+ */
+export function buildFieldCatalog(
+  registry: FieldRegistry = EVENTS_FIELD_REGISTRY,
+): string {
+  const lines = registry.fields
+    .filter((field) => field.directFilter !== false)
+    .map(fieldCatalogLine);
+  if (registry.metadata && registry.numericMetadata) {
+    lines.push(NUMERIC_METADATA_CATALOG_LINE);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Comma-joined ids of the fields that support null checks (`is null` /
+ * `is not null`). Registry-derived for the same reason as `buildFieldCatalog`
+ * — shared verbatim by the code-built prompt and the `{{nullable_ids}}`
+ * managed-prompt variable.
+ */
+export function nullableFieldIds(
+  registry: FieldRegistry = EVENTS_FIELD_REGISTRY,
+): string {
+  return registry.fields
+    .filter((f) => f.nullable)
+    .map((f) => f.id)
+    .join(", ");
+}
+
+/**
+ * Build the STATIC system prompt: role, output format, column catalog, and
+ * all fixed rules/examples, anchored to `currentDatetime` (so relative time
+ * expressions like "today" / "last 24h" resolve against the request time).
+ * This includes the "## Refining existing filters" rules — those are
+ * instructions on HOW to use the current filters, not the filters
+ * themselves, so they belong in the system prompt and stay unconditionally
+ * present. They're harmless when no current filters are sent: the rule text
+ * itself is conditioned on "if there are current filters ... in the
+ * following message".
+ *
+ * Deliberately holds no per-request DATA — the current query being refined
+ * and the observed project data are dynamic values, not instructions, so they
+ * travel in a separate message (`buildFilterContextMessage`). This keeps the
+ * self-traced generation legible (prompt vs. injected data are visibly
+ * different messages), stops a later user turn from being able to outrank
+ * rules that would otherwise ride along in a user message, and sets up the
+ * skeleton to become a managed prompt without dynamic values baked into its
+ * text.
+ *
+ * This is the FALLBACK path — used when the managed `search-bar-filter`
+ * Langfuse prompt can't be used: self-hosted (no AI-features keys), a
+ * fetch/compile failure, or a malformed compiled prompt. It is NOT gated on AI
+ * telemetry — a telemetry-off org still gets the managed prompt (see
+ * `resolveFilterPrompt.ts`). Its instructional prose is intentionally allowed
+ * to drift from the
+ * managed prompt's prose over time (the managed prompt is edited live in
+ * Langfuse); only the registry-derived catalog/nullable-ids stay identical
+ * across both, via `buildFieldCatalog` / `nullableFieldIds`.
  */
 export function buildFilterSystemPrompt(
   currentDatetime: string,
-  currentQuery?: string,
-  dataContext?: string,
+  registry: FieldRegistry = EVENTS_FIELD_REGISTRY,
 ): string {
-  const catalog = FIELDS.map(fieldCatalogLine).join("\n");
-  const nullableIds = FIELDS.filter((f) => f.nullable).map((f) => f.id);
-  const refine = (currentQuery ?? "").trim();
-  const data = (dataContext ?? "").trim();
-  const dataSection =
-    data.length > 0
-      ? `\n## Observed project data\n\nMap the request to the columns, values, and metadata keys that ACTUALLY appear below — prefer an observed value/metadata key over guessing a column. If a phrase matches a metadata key, use \`metadata.<key>\`. Do not invent values that aren't here unless the user gave a literal one.\n\n${data}\n`
-      : "";
-  const refineSection =
-    refine.length > 0
-      ? `\n## Current filters — REFINE, do not replace
+  const catalog = buildFieldCatalog(registry);
+  const nullableIds = nullableFieldIds(registry);
 
-The user ALREADY has these filters applied (same syntax as your output):
-\`${refine}\`
+  if (registry.id === "evaluationRules" || registry.id === "ruleSamples") {
+    return `You generate observation filters for a Langfuse evaluation rule.
+Respond with ONLY a JSON array of flat FilterState objects. Use only canonical
+columns from this catalog and only the documented type/operator/value shape:
 
-The new request is an EDIT to this set, not a fresh start. Rules:
-- KEEP every existing filter unless the request explicitly removes it or directly contradicts it.
-- ADD a filter for whatever the request narrows down to.
-- Only modify or drop a filter the request actually targets.
+${catalog}
 
-A phrase like "only X" / "just X" / "show me X" / "narrow to X" means ADD an X filter ON TOP OF the current ones — it does NOT mean discard the rest. Return the COMPLETE resulting array (existing filters that remain PLUS any new ones), never just the new delta.
+Metadata uses {"type":"stringObject","column":"metadata","key":"<key>","operator":"="|"contains"|"does not contain"|"starts with"|"ends with","value":"<string>"}.
+Nullable columns (${nullableIds}) use type "null", operator "is null" or "is not null", and value "".
+Tags use the canonical "tags" column. Never emit full-text search, score filters,
+time-range filters, or a column not present in the catalog. Prefer observed values
+and metadata keys when supplied. Return [] when the request has no concrete match.
 
-Worked example — current filters \`level:ERROR\`, request "only in production":
-you return BOTH filters, not just environment:
-[{"type":"stringOptions","column":"level","operator":"any of","value":["ERROR"]},{"type":"stringOptions","column":"environment","operator":"any of","value":["production"]}]
-`
-      : "";
+When current filters are supplied, return the complete updated filter set: keep
+existing filters unless the request explicitly removes or contradicts them.
+
+Current datetime: ${currentDatetime}`;
+  }
 
   return `## Role
 
@@ -134,10 +200,13 @@ column matches. You can filter on:
   **negation / exclusion**.
 
 Prefer values, metadata keys, and score names that appear in the observed
-project data below (when provided) over inventing your own. Use real catalog
-columns for standard fields; for anything custom or domain-specific, use
-\`metadata.<key>\`. Don't fall back to a vague column guess when metadata or
-content search expresses the intent better.
+project data (when provided) over inventing your own — map the request to the
+columns, values, and metadata keys that ACTUALLY appear there rather than
+guessing, and don't invent a value that isn't present unless the user gave
+that literal value themselves. Use real catalog columns for standard fields;
+for anything custom or domain-specific, use \`metadata.<key>\`. Don't fall back
+to a vague column guess when metadata or content search expresses the intent
+better.
 
 If the request is vague or maps to no concrete filter (e.g. "unusual",
 "interesting", "weird", "anything odd"), return [] — do NOT invent columns,
@@ -178,7 +247,14 @@ If the request names a domain-specific attribute that is NOT a catalog column
 step"), filter on metadata: \`{"type":"stringObject","column":"metadata","key":"<key>",...}\`.
 When the observed project data lists a metadata key that matches the user's
 phrase (e.g. "routing queue" → metadata.routing.queue), use that exact key. Use
-"contains" when the user gives a fuzzy/partial value, "=" for an exact value.
+"contains" when the user gives a fuzzy/partial value, "=" for an exact value.${
+    registry.numericMetadata
+      ? `
+To compare a metadata value as a number, or for a current filter that the
+"metadata.<key> (numeric)" catalog line marks as numeric, use that line (type
+"numberObject").`
+      : ""
+  }
 
 ## Scores (evaluation results)
 
@@ -193,7 +269,7 @@ NEVER use ${SCORE_COLUMNS.observation.numeric} / ${SCORE_COLUMNS.observation.cat
 
 ## Null checks
 
-For nullable columns, "has no X" / "is missing X" → {"type": "null", "column": "<column>", "operator": "is null" | "is not null", "value": ""}. Nullable columns: ${nullableIds.join(", ")}.
+For nullable columns, "has no X" / "is missing X" → {"type": "null", "column": "<column>", "operator": "is null" | "is not null", "value": ""}. Nullable columns: ${nullableIds}.
 
 ## Full-text / content search
 
@@ -226,11 +302,26 @@ traceTags is an array. "tagged a or b" → any of [a, b]; "tagged BOTH a and b" 
 - "root spans" / "top-level" → isRootObservation = true.
 - "named X" / "called X" → the name or traceName column (NOT environment).
 
+## Refining existing filters
+
+If there are current filters provided in the following message, the user
+ALREADY has those filters applied (same syntax as your output). The new
+request is an EDIT to this set, not a fresh start. Rules:
+- KEEP every existing filter unless the request explicitly removes it or directly contradicts it.
+- ADD a filter for whatever the request narrows down to.
+- Only modify or drop a filter the request actually targets.
+
+A phrase like "only X" / "just X" / "show me X" / "narrow to X" means ADD an X filter ON TOP OF the current ones — it does NOT mean discard the rest. Return the COMPLETE resulting array (existing filters that remain PLUS any new ones), never just the new delta.
+
+Worked example — current filters \`level:ERROR\`, request "only in production":
+you return BOTH filters, not just environment:
+[{"type":"stringOptions","column":"level","operator":"any of","value":["ERROR"]},{"type":"stringOptions","column":"environment","operator":"any of","value":["production"]}]
+
 ## Current datetime
 
 The current datetime is: ${currentDatetime}
 Use it to resolve relative time expressions against the startTime column.
-${refineSection}${dataSection}
+
 ## Examples
 
 These span the full surface — comparisons, scores, metadata, content search,
@@ -260,4 +351,51 @@ Output: [{"type":"arrayOptions","column":"traceTags","operator":"all of","value"
 
 Input: "gpt-4 generations costing more than $0.50 that aren't errors"
 Output: [{"type":"stringOptions","column":"providedModelName","operator":"any of","value":["gpt-4"]},{"type":"stringOptions","column":"type","operator":"any of","value":["GENERATION"]},{"type":"number","column":"totalCost","operator":">","value":0.5},{"type":"stringOptions","column":"level","operator":"none of","value":["ERROR"]}]`;
+}
+
+/**
+ * Build the INJECTED-CONTEXT message: the current filters being refined and
+ * the observed project data, as a SEPARATE message from the system skeleton
+ * (`buildFilterSystemPrompt`). Both are dynamic, request-specific VALUES, not
+ * instructions — keeping them out of the system prompt is what lets a trace
+ * show "here is the prompt" and "here is the data we handed it" as distinct
+ * messages instead of one undifferentiated blob.
+ *
+ * This message carries ONLY the values, never the rules for how to use them:
+ * the refine rules ("## Refining existing filters") and the observed-data
+ * usage rules live in `buildFilterSystemPrompt` instead, so a later USER turn
+ * (the actual request) can never outrank them the way it could when the
+ * rules travelled in a user message. Putting untrusted/variable instructions
+ * in a user turn risks the model treating the next user turn as an override.
+ *
+ * Returns `null` when there is neither a current query nor data context, so
+ * the caller can omit the message entirely rather than sending an empty one.
+ */
+export function buildFilterContextMessage(
+  currentQuery?: string,
+  dataContext?: string,
+): string | null {
+  const refine = (currentQuery ?? "").trim();
+  const data = (dataContext ?? "").trim();
+  if (refine.length === 0 && data.length === 0) return null;
+
+  const refineSection =
+    refine.length > 0
+      ? `## Current filters
+
+Refine these (same syntax as your output):
+\`${refine}\`
+`
+      : "";
+  const dataSection =
+    data.length > 0
+      ? `## Observed project data
+
+${data}
+`
+      : "";
+
+  return refineSection.length > 0 && dataSection.length > 0
+    ? `${refineSection}\n${dataSection}`
+    : `${refineSection}${dataSection}`;
 }

@@ -1,4 +1,5 @@
 import { isMediaContentType, type MediaContentType } from "../../domain/media";
+import { defineOwnValue } from "../../utils/objects";
 
 const MAX_RECURSION_DEPTH = 10;
 const DATA_URI_PREFIX = "data:";
@@ -16,8 +17,22 @@ export type MediaPayloadKind =
   | "ai_sdk_v6"
   | "ai_sdk_v7";
 
+export type MediaInvalidReason =
+  | "empty_payload"
+  | "invalid_base64"
+  | "invalid_base64_length"
+  | "invalid_base64_padding"
+  | "malformed_data_uri_header"
+  | "decode_failed";
+
+export type MediaIgnoredReason =
+  | "implausible_data_uri_prefix"
+  | "placeholder_image"
+  | "unsupported_content_type";
+
 export type MediaPayloadCandidate = {
-  base64Data: string;
+  encodedData: string;
+  encoding: "base64" | "python_bytes_literal";
   contentType: MediaContentType;
   kind: MediaPayloadKind;
   source: "base64_data_uri" | "bytes";
@@ -39,15 +54,36 @@ type TransformParams = {
   processCandidate: (
     candidate: MediaPayloadCandidate,
   ) => Promise<string | undefined>;
-  onInvalidCandidate: (kind: MediaPayloadKind) => void;
+  onInvalidCandidate: (
+    kind: MediaPayloadKind,
+    reason: MediaInvalidReason,
+  ) => void;
+  onIgnoredCandidate: (
+    kind: MediaPayloadKind,
+    reason: MediaIgnoredReason,
+  ) => void;
   onDetectionPath: (path: MediaDetectionPath, checkedBytes: number) => void;
 };
 
-type DataUriOccurrence = {
-  start: number;
-  end: number;
-  candidate?: MediaPayloadCandidate;
-};
+type DataUriOccurrence =
+  | {
+      start: number;
+      end: number;
+      status: "valid";
+      candidate: MediaPayloadCandidate;
+    }
+  | {
+      start: number;
+      end: number;
+      status: "invalid";
+      reason: MediaInvalidReason;
+    }
+  | {
+      start: number;
+      end: number;
+      status: "ignored";
+      reason: MediaIgnoredReason;
+    };
 
 type TransformState = {
   changed: boolean;
@@ -171,12 +207,7 @@ async function replaceDataUris(
 ): Promise<{ value: string; bytesRemoved: number }> {
   params.onDetectionPath("data_uri", Buffer.byteLength(value, "utf8"));
   const occurrences = findDataUris(value);
-  if (occurrences.length === 0) {
-    if (value.startsWith(DATA_URI_PREFIX)) {
-      params.onInvalidCandidate("data_uri");
-    }
-    return { value, bytesRemoved: 0 };
-  }
+  if (occurrences.length === 0) return { value, bytesRemoved: 0 };
 
   let output = "";
   let cursor = 0;
@@ -185,8 +216,11 @@ async function replaceDataUris(
   for (const occurrence of occurrences) {
     const original = value.slice(occurrence.start, occurrence.end);
     output += value.slice(cursor, occurrence.start);
-    if (!occurrence.candidate) {
-      params.onInvalidCandidate("data_uri");
+    if (occurrence.status === "invalid") {
+      params.onInvalidCandidate("data_uri", occurrence.reason);
+      output += original;
+    } else if (occurrence.status === "ignored") {
+      params.onIgnoredCandidate("data_uri", occurrence.reason);
       output += original;
     } else {
       const resolvedReplacement = await params.processCandidate(
@@ -220,21 +254,38 @@ function findDataUris(value: string): DataUriOccurrence[] {
     let start = value.indexOf(DATA_URI_PREFIX, cursor);
     if (start === -1) break;
 
+    if (!hasPlausibleDataUriBoundary(value, start)) {
+      occurrences.push({
+        start,
+        end: start + DATA_URI_PREFIX.length,
+        status: "ignored",
+        reason: "implausible_data_uri_prefix",
+      });
+      cursor = start + DATA_URI_PREFIX.length;
+      continue;
+    }
+
     let headerCursor = start + DATA_URI_PREFIX.length;
     let contentTypeEnd: number | undefined;
     let markerStart: number | undefined;
     while (headerCursor < value.length) {
       if (value.startsWith(DATA_URI_PREFIX, headerCursor)) {
-        start = headerCursor;
-        headerCursor += DATA_URI_PREFIX.length;
-        contentTypeEnd = undefined;
-        markerStart = undefined;
+        if (hasPlausibleDataUriBoundary(value, headerCursor)) {
+          start = headerCursor;
+          headerCursor += DATA_URI_PREFIX.length;
+          contentTypeEnd = undefined;
+          markerStart = undefined;
+        } else {
+          headerCursor += DATA_URI_PREFIX.length;
+        }
         continue;
       }
       const code = value.charCodeAt(headerCursor);
       if (code === 44) break;
       if (code === 59) {
-        contentTypeEnd ??= headerCursor;
+        if (contentTypeEnd === undefined) {
+          contentTypeEnd = headerCursor;
+        }
         if (value.startsWith(BASE64_MARKER, headerCursor)) {
           markerStart = headerCursor;
           break;
@@ -250,6 +301,20 @@ function findDataUris(value: string): DataUriOccurrence[] {
     }
 
     const dataStart = markerStart + BASE64_MARKER.length;
+    const contentType = value.slice(
+      start + DATA_URI_PREFIX.length,
+      contentTypeEnd ?? markerStart,
+    );
+    const header = value.slice(start + DATA_URI_PREFIX.length, markerStart);
+    const invalidHeader = getInvalidDataUriHeaderReason(header, contentType);
+    if (invalidHeader) {
+      // Do not walk a potentially multi-megabyte body when its prefix already
+      // proves that it cannot be uploaded.
+      occurrences.push({ start, end: dataStart, ...invalidHeader });
+      cursor = dataStart;
+      continue;
+    }
+
     let end = dataStart;
     let padding = 0;
     let valid = true;
@@ -264,31 +329,204 @@ function findDataUris(value: string): DataUriOccurrence[] {
       end += 1;
     }
 
-    const contentType = value.slice(
-      start + DATA_URI_PREFIX.length,
-      contentTypeEnd ?? markerStart,
-    );
     const base64Data = value.slice(dataStart, end);
-    occurrences.push({
-      start,
-      end,
-      candidate:
-        valid &&
-        base64Data.length > 0 &&
-        base64Data.length % 4 !== 1 &&
-        isMediaContentType(contentType)
-          ? {
-              base64Data,
-              contentType,
-              kind: "data_uri",
-              source: "base64_data_uri",
-            }
-          : undefined,
-    });
+
+    if (base64Data.length === 0) {
+      occurrences.push({
+        start,
+        end,
+        status: "invalid",
+        reason:
+          end < value.length && !isDataUriTerminator(value.charCodeAt(end))
+            ? "invalid_base64"
+            : "empty_payload",
+      });
+    } else if (
+      end < value.length &&
+      !isDataUriTerminator(value.charCodeAt(end))
+    ) {
+      occurrences.push({
+        start,
+        end,
+        status: "invalid",
+        reason: "invalid_base64",
+      });
+    } else if (wrapsOntoNextLine(value, base64Data, end)) {
+      // One line of a larger attachment: replacing it would upload a cut-off file.
+      occurrences.push({
+        start,
+        end,
+        status: "invalid",
+        reason: "invalid_base64",
+      });
+    } else if (!valid) {
+      occurrences.push({
+        start,
+        end,
+        status: "invalid",
+        reason: "invalid_base64_padding",
+      });
+    } else if (base64Data.length % 4 === 1) {
+      occurrences.push({
+        start,
+        end,
+        status: "invalid",
+        reason: "invalid_base64_length",
+      });
+    } else if (isPlaceholderImage(contentType, base64Data.length - padding)) {
+      occurrences.push({
+        start,
+        end,
+        status: "ignored",
+        reason: "placeholder_image",
+      });
+    } else {
+      occurrences.push({
+        start,
+        end,
+        status: "valid",
+        candidate: {
+          encodedData: base64Data,
+          encoding: "base64",
+          contentType: contentType as MediaContentType,
+          kind: "data_uri",
+          source: "base64_data_uri",
+        },
+      });
+    }
     cursor = Math.max(end, dataStart);
   }
 
   return occurrences;
+}
+
+/**
+ * Whether a payload of `unpaddedLength` base64 characters is too short to be an
+ * image: a few bytes labelled as one are a placeholder or an example, not an
+ * attachment. Other types can be that short.
+ */
+function isPlaceholderImage(
+  contentType: string,
+  unpaddedLength: number,
+): boolean {
+  const smallestImageBytes = 16;
+  return (
+    contentType.startsWith("image/") &&
+    Math.floor((unpaddedLength * 3) / 4) < smallestImageBytes
+  );
+}
+
+/**
+ * Whether the base64 that ends at `end` may wrap onto the next line: its line
+ * ends there and the next line starts with a base64 character. Such a URI may be
+ * one line of a larger attachment, so it stays inline even when the next line is
+ * ordinary text. A line break counts whether it is a character or still written
+ * as a JSON escape. Padding ends base64, so a padded payload never wraps.
+ */
+function wrapsOntoNextLine(
+  value: string,
+  base64Data: string,
+  end: number,
+): boolean {
+  if (base64Data.endsWith("=")) return false;
+  let cursor = end;
+  while (value.charCodeAt(cursor) === 32 || value.charCodeAt(cursor) === 9) {
+    cursor += 1;
+  }
+  const lineBreak = value.charCodeAt(cursor);
+  const escapedBreak = escapedWhitespace(value, cursor);
+  if (
+    lineBreak !== 10 &&
+    lineBreak !== 13 &&
+    escapedBreak?.letter !== 110 &&
+    escapedBreak?.letter !== 114
+  ) {
+    return false;
+  }
+  for (;;) {
+    while ([9, 10, 12, 13, 32].includes(value.charCodeAt(cursor))) cursor += 1;
+    const escaped = escapedWhitespace(value, cursor);
+    if (!escaped) break;
+    cursor += escaped.length;
+  }
+  return isBase64Character(value.charCodeAt(cursor), false);
+}
+
+/**
+ * The letter and length of a JSON whitespace escape (`\n`, `\r` or `\t`) at
+ * `start`. Each layer of JSON held in a string adds backslashes before the letter.
+ */
+function escapedWhitespace(
+  value: string,
+  start: number,
+): { letter: number; length: number } | undefined {
+  let backslashes = 0;
+  while (value.charCodeAt(start + backslashes) === 92) backslashes += 1;
+  const letter = value.charCodeAt(start + backslashes);
+  return backslashes > 0 && (letter === 110 || letter === 114 || letter === 116)
+    ? { letter, length: backslashes + 1 }
+    : undefined;
+}
+
+function getInvalidDataUriHeaderReason(
+  header: string,
+  contentType: string,
+):
+  | {
+      status: "invalid";
+      reason: "malformed_data_uri_header";
+    }
+  | {
+      status: "ignored";
+      reason: "unsupported_content_type";
+    }
+  | undefined {
+  const parameters = header.slice(contentType.length);
+  if (
+    !/^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*$/.test(
+      contentType,
+    ) ||
+    !/^(?:;[A-Za-z0-9!#$&^_.+-]+=[^;,\s"'<>[\]{}]+)*$/.test(parameters)
+  ) {
+    return { status: "invalid", reason: "malformed_data_uri_header" };
+  }
+  if (!isMediaContentType(contentType)) {
+    return { status: "ignored", reason: "unsupported_content_type" };
+  }
+}
+
+function hasPlausibleDataUriBoundary(value: string, start: number): boolean {
+  if (start === 0) return true;
+  const previousCode = value.charCodeAt(start - 1);
+  return !(
+    (previousCode >= 48 && previousCode <= 57) ||
+    (previousCode >= 65 && previousCode <= 90) ||
+    (previousCode >= 97 && previousCode <= 122) ||
+    previousCode === 45 ||
+    previousCode === 95
+  );
+}
+
+function isDataUriTerminator(code: number): boolean {
+  // Embedded Data URIs commonly end immediately before sentence punctuation.
+  return (
+    Number.isNaN(code) ||
+    code === 9 ||
+    code === 10 ||
+    code === 13 ||
+    code === 32 ||
+    code === 33 ||
+    code === 34 ||
+    code === 39 ||
+    code === 41 ||
+    code === 44 ||
+    code === 46 ||
+    code === 59 ||
+    code === 62 ||
+    code === 63 ||
+    code === 93 ||
+    code === 125
+  );
 }
 
 /**
@@ -390,21 +628,6 @@ function setTraversalValue(node: TraversalNode, value: unknown): void {
   defineOwnValue(node.parent, node.key, value);
 }
 
-function defineOwnValue(
-  target: object,
-  property: PropertyKey,
-  value: unknown,
-): void {
-  // Avoid invoking user-controlled setters such as an own `__proto__` setter
-  // when replacing values inside parsed or SDK-provided payloads.
-  Object.defineProperty(target, property, {
-    configurable: true,
-    enumerable: true,
-    value,
-    writable: true,
-  });
-}
-
 function matchStructuredMedia(
   value: Record<string, unknown>,
 ): StructuredMedia | undefined {
@@ -427,12 +650,15 @@ function matchStructuredMedia(
   }
 
   if (value.type === "file" && typeof value.mediaType === "string") {
-    const property =
-      typeof value.data === "string"
-        ? "data"
-        : typeof value.image === "string"
-          ? "image"
-          : undefined;
+    const property = (() => {
+      if (typeof value.data === "string") {
+        return "data";
+      }
+      if (typeof value.image === "string") {
+        return "image";
+      }
+      return undefined;
+    })();
     if (property) {
       return {
         target: value,
@@ -470,13 +696,17 @@ async function replaceStructuredMedia(
 ): Promise<number | undefined> {
   if (isMediaReference(media.content) || isRemoteUrl(media.content)) return;
 
-  const candidate = parseRawBase64(media);
-  if (!candidate) {
-    params.onInvalidCandidate(media.kind);
+  const candidate = parseStructuredMediaCandidate(media);
+  if (candidate.status === "ignored") {
+    params.onIgnoredCandidate(media.kind, candidate.reason);
+    return;
+  }
+  if (candidate.status === "invalid") {
+    params.onInvalidCandidate(media.kind, candidate.reason);
     return;
   }
 
-  const replacement = await params.processCandidate(candidate);
+  const replacement = await params.processCandidate(candidate.candidate);
   if (replacement) {
     defineOwnValue(media.target, media.property, replacement);
     return Math.max(
@@ -487,37 +717,74 @@ async function replaceStructuredMedia(
   }
 }
 
-function parseRawBase64(
+function parseStructuredMediaCandidate(
   media: StructuredMedia,
-): MediaPayloadCandidate | undefined {
-  if (!isMediaContentType(media.contentType)) return;
+):
+  | { status: "valid"; candidate: MediaPayloadCandidate }
+  | { status: "invalid"; reason: MediaInvalidReason }
+  | { status: "ignored"; reason: MediaIgnoredReason } {
+  if (!isMediaContentType(media.contentType)) {
+    return { status: "ignored", reason: "unsupported_content_type" };
+  }
 
   if (media.content.startsWith(DATA_URI_PREFIX)) {
     const occurrences = findDataUris(media.content);
-    const candidate =
+    const occurrence =
       occurrences.length === 1 &&
       occurrences[0]?.start === 0 &&
       occurrences[0]?.end === media.content.length
-        ? occurrences[0].candidate
+        ? occurrences[0]
         : undefined;
-    return candidate
-      ? {
-          ...candidate,
-          contentType: media.contentType,
-          kind: media.kind,
-          source: "bytes",
-        }
-      : undefined;
+    if (!occurrence) {
+      return { status: "invalid", reason: "invalid_base64" };
+    }
+    if (occurrence.status !== "valid") return occurrence;
+    return {
+      status: "valid",
+      candidate: {
+        ...occurrence.candidate,
+        contentType: media.contentType,
+        kind: media.kind,
+        source: "bytes",
+      },
+    };
+  }
+
+  if (isPythonBytesLiteral(media.content)) {
+    return {
+      status: "valid",
+      candidate: {
+        encodedData: media.content,
+        encoding: "python_bytes_literal",
+        contentType: media.contentType,
+        kind: media.kind,
+        source: "bytes",
+      },
+    };
   }
 
   return isValidBase64(media.content)
     ? {
-        base64Data: media.content,
-        contentType: media.contentType,
-        kind: media.kind,
-        source: "bytes",
+        status: "valid",
+        candidate: {
+          encodedData: media.content,
+          encoding: "base64",
+          contentType: media.contentType,
+          kind: media.kind,
+          source: "bytes",
+        },
       }
-    : undefined;
+    : { status: "invalid", reason: "invalid_base64" };
+}
+
+function isPythonBytesLiteral(value: string): boolean {
+  const quote = value[1];
+  return (
+    value.length >= 3 &&
+    value[0] === "b" &&
+    (quote === "'" || quote === '"') &&
+    value.at(-1) === quote
+  );
 }
 
 /**
@@ -542,9 +809,12 @@ function mayContainSerializedMedia(value: string): boolean {
 }
 
 function isMediaReference(value: string): boolean {
+  // Only one whole reference is opaque; mixed text can still contain inline media.
   return (
     value.startsWith(MEDIA_REFERENCE_PREFIX) &&
-    value.endsWith(MEDIA_REFERENCE_SUFFIX)
+    value.endsWith(MEDIA_REFERENCE_SUFFIX) &&
+    value.indexOf(MEDIA_REFERENCE_SUFFIX, MEDIA_REFERENCE_PREFIX.length) ===
+      value.length - MEDIA_REFERENCE_SUFFIX.length
   );
 }
 

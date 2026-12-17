@@ -5,67 +5,103 @@ per-model results add useful context for a future run. It is orientation only;
 reconfirm every price and tier against official provider sources before making
 a change or reporting a row as confirmed.
 
-The audit agent may replace the snapshot below with its complete current table.
-Keep only one snapshot, never append an unbounded run history, never persist a
+The audit agent may replace the snapshot below with its complete current
+`modelsChecked` table, and only in a run that also changes
+`default-model-prices.json` or `packages/shared/src/server/llm/types.ts`.
+Keep only one snapshot, never append run history or narrative, never persist a
 partial set of checked models, and do not update this file only to refresh the
-date.
+audit date. Durable facts belong in `provider-sources-and-price-keys.md`.
 
 ## Latest useful snapshot
 
-**Audit date:** 2026-07-13
+Audit date: 2026-12-15. Scope: the OpenAI pricing aggregate table (full
+gpt-4.1/gpt-4o/gpt-5.x/gpt-6.x lineup plus the Cyber specialized models), the
+active Anthropic Claude lineup, the Gemini 4 family plus the active Gemini 3.x
+Flash tier, TypeSafe Jev, the due `gemini-4-argon` Google AI Studio
+discontinuation, and a check for any new OpenAI deprecation batch or newly
+released major model across OpenAI, Anthropic, and Google Gemini.
 
-All prices listed as `$X / MTok` (per million tokens). Per-token JSON values: divide by 1,000,000.
+One real change: `gemini-4-argon`'s Google AI Studio discontinuation
+(scheduled 2026-12-15) is now in effect — the Gemini models page states it is
+"deprecated" and, "Effective December 15, 2026, it will no longer be
+available to select in Google AI Studio," auto-routing to `gemini-4-carbon`.
+Removed from `googleAIStudioModels`; its pricing entry is kept (unchanged,
+still identical to `gemini-4-carbon`'s rates). Left in `vertexAIModels`
+because the Vertex AI lifecycle page is unreachable (redirects outside the
+allowed WebFetch domains), so its Vertex retirement status stays unresolved.
 
-| Provider | Model / pricing entry | Pricing checked | Price confirmed | Tiering checked | Tiering correct | Change | Official source(s) | Comments |
-| -------- | --------------------- | --------------- | --------------- | --------------- | --------------- | ------ | ------------------ | -------- |
-| Anthropic | claude-fable-5 | Input $10/MTok (10e-6), Output $50/MTok (50e-6), 5m cache write $12.5/MTok (12.5e-6), 1h cache write $20/MTok (20e-6), cache read $1/MTok (1e-6) | Yes | Flat 1M context at standard pricing — no large-context tier | Yes | None | https://platform.claude.com/docs/en/about-claude/pricing | Confirmed in Long context pricing section. No Large Context tier in file — correct. |
-| Anthropic | claude-mythos-5 | Input $10/MTok (10e-6), Output $50/MTok (50e-6), 5m cache write $12.5/MTok (12.5e-6), 1h cache write $20/MTok (20e-6), cache read $1/MTok (1e-6) | Yes | Flat 1M context at standard pricing — no large-context tier | Yes | None | https://platform.claude.com/docs/en/about-claude/pricing | Limited availability (Project Glasswing). Same prices as Fable 5. Claude Mythos Preview also listed in flat-context list but has no pricing row and no selectable model entry; no changes needed. |
-| Anthropic | claude-opus-4-8 | Input $5/MTok (5e-6), Output $25/MTok (25e-6), 5m cache write $6.25/MTok (6.25e-6), 1h cache write $10/MTok (10e-6), cache read $0.5/MTok (0.5e-6) | Yes | Flat 1M context at standard pricing — no large-context tier | Yes | None | https://platform.claude.com/docs/en/about-claude/pricing | Fast mode available at $10/$50 per input/output MTok (additional SKU, not in pricing file). |
-| Anthropic | claude-opus-4-7 | Input $5/MTok (5e-6), Output $25/MTok (25e-6), 5m cache write $6.25/MTok (6.25e-6), 1h cache write $10/MTok (10e-6), cache read $0.5/MTok (0.5e-6) | Yes | Flat 1M context at standard pricing — no large-context tier | Yes | None | https://platform.claude.com/docs/en/about-claude/pricing | Fast mode deprecated July 24 2026. |
-| Anthropic | claude-opus-4-6 | Input $5/MTok (5e-6), Output $25/MTok (25e-6), 5m cache write $6.25/MTok (6.25e-6), 1h cache write $10/MTok (10e-6), cache read $0.5/MTok (0.5e-6) | Yes | Flat 1M context at standard pricing — no large-context tier | Yes | None | https://platform.claude.com/docs/en/about-claude/pricing | `inference_geo: "us"` adds 1.1x multiplier for this and later models. |
-| Anthropic | claude-opus-4-5-20251101 | Input $5/MTok (5e-6), Output $25/MTok (25e-6), 5m cache write $6.25/MTok (6.25e-6), 1h cache write $10/MTok (10e-6), cache read $0.5/MTok (0.5e-6) | Yes | Flat 1M context at standard pricing — no large-context tier | Yes | None | https://platform.claude.com/docs/en/about-claude/pricing | Listed as "Claude Opus 4.5" on pricing page. File uses dated ID claude-opus-4-5-20251101. |
-| Anthropic | claude-opus-4-1-20250805 | Input $15/MTok (15e-6), Output $75/MTok (75e-6), 5m cache write $18.75/MTok, 1h cache write $30/MTok, cache read $1.5/MTok | Yes | No tiering — deprecated model | Not applicable | None | https://platform.claude.com/docs/en/about-claude/pricing | Deprecated. Retained for backward pricing compatibility. |
-| Anthropic | claude-opus-4-20250514 | Input $15/MTok (15e-6), Output $75/MTok (75e-6), 5m cache write $18.75/MTok, 1h cache write $30/MTok, cache read $1.5/MTok | Yes | No tiering — retired model | Not applicable | None | https://platform.claude.com/docs/en/about-claude/pricing | Retired except on Google Cloud. |
-| Anthropic | claude-sonnet-5 | Input $2/MTok (2e-6), Output $10/MTok (10e-6), 5m cache write $2.5/MTok, 1h cache write $4/MTok, cache read $0.2/MTok | Yes | Flat 1M context at standard pricing — no large-context tier; introductory prices through August 31 2026 | Yes | None | https://platform.claude.com/docs/en/about-claude/pricing | Introductory pricing in effect through Aug 31 2026. Standard pricing from Sep 1 2026: $3/$15, cache $3.75/$6/$0.30. File must be updated after Aug 31 2026. |
-| Anthropic | claude-sonnet-4-6 | Input $3/MTok (3e-6), Output $15/MTok (15e-6), 5m cache write $3.75/MTok, 1h cache write $6/MTok, cache read $0.3/MTok | Yes | Flat 1M context at standard pricing — no large-context tier | Yes | None | https://platform.claude.com/docs/en/about-claude/pricing | Confirmed flat list (no Large Context tier). |
-| Anthropic | claude-sonnet-4-5-20250929 | Input $3/MTok (3e-6), Output $15/MTok (15e-6), 5m cache write $3.75/MTok, 1h cache write $6/MTok, cache read $0.3/MTok | Yes | Large Context tier active for >200K input tokens at 2× input / 1.5× output | No | None | https://platform.claude.com/docs/en/about-claude/pricing | Sonnet 4.5 is NOT on the flat list; Large Context tier is retained. Official page does not explicitly state >200K tier pricing for Sonnet 4.5; tier was set when model was added. |
-| Anthropic | claude-sonnet-4-20250514 | Input $3/MTok (3e-6), Output $15/MTok (15e-6), 5m cache write $3.75/MTok, 1h cache write $6/MTok, cache read $0.3/MTok | Yes | No tiering — retired model | Not applicable | None | https://platform.claude.com/docs/en/about-claude/pricing | Retired except on Bedrock and Google Cloud. |
-| Anthropic | claude-haiku-4-5-20251001 | Input $1/MTok (1e-6), Output $5/MTok (5e-6), 5m cache write $1.25/MTok, 1h cache write $2/MTok, cache read $0.1/MTok | Yes | No large-context tier noted — Haiku 4.5 not on flat list | Not applicable | None | https://platform.claude.com/docs/en/about-claude/pricing | Haiku 4.5 is NOT on the flat list. No Large Context tier in file — consistent with not being on list. |
-| Anthropic | claude-3-5-haiku-20241022 | Input $0.8/MTok (8e-7), Output $4/MTok (4e-6), 5m cache write $1/MTok, 1h cache write $1.6/MTok, cache read $0.08/MTok | Yes | No tiering — retired model | Not applicable | None | https://platform.claude.com/docs/en/about-claude/pricing | Retired except on Bedrock and Google Cloud. |
-| Anthropic | claude-3.7-sonnet-20250219 | Input $3/MTok, Output $15/MTok, cache $3.75/$6/$0.3 per MTok | No | No tiering visible | Not applicable | None | https://platform.claude.com/docs/en/about-claude/pricing | Not listed on current official pricing page. File retains previously set prices. |
-| Anthropic | claude-3.5-sonnet-20241022 | Input $3/MTok, Output $15/MTok, cache $3.75/$6/$0.3 per MTok | No | No tiering visible | Not applicable | None | https://platform.claude.com/docs/en/about-claude/pricing | Not listed on current official pricing page. |
-| Anthropic | claude-3-5-sonnet-20240620 | Input $3/MTok, Output $15/MTok, cache $3.75/$6/$0.3 per MTok | No | No tiering visible | Not applicable | None | https://platform.claude.com/docs/en/about-claude/pricing | Not listed on current official pricing page. |
-| Anthropic | claude-3-opus-20240229 | Input $15/MTok, Output $75/MTok | No | No tiering | Not applicable | None | https://platform.claude.com/docs/en/about-claude/pricing | Legacy. Not on current pricing page. |
-| Anthropic | claude-3-sonnet-20240229 | Input $3/MTok, Output $15/MTok, cache set | No | No tiering | Not applicable | None | https://platform.claude.com/docs/en/about-claude/pricing | Legacy. Not on current pricing page. |
-| Anthropic | claude-3-haiku-20240307 | Input $0.25/MTok, Output $1.25/MTok | No | No tiering | Not applicable | None | https://platform.claude.com/docs/en/about-claude/pricing | Legacy. Not on current pricing page. |
-| OpenAI | gpt-5.6-sol | Input $5/MTok (5e-6), Cached input $0.5/MTok (0.5e-6), Output $30/MTok (30e-6) | Yes | Large Context (>272K tokens): input $10/MTok (10e-6), cached $1/MTok, output $45/MTok (45e-6) | Yes | None | https://developers.openai.com/api/docs/pricing | Reasoning model. 272K threshold unique to gpt-5.6 family. |
-| OpenAI | gpt-5.6-terra | Input $2.5/MTok (2.5e-6), Cached input $0.25/MTok (0.25e-6), Output $15/MTok (15e-6) | Yes | Large Context (>272K tokens): input $5/MTok, cached $0.5/MTok, output $22.5/MTok | Yes | None | https://developers.openai.com/api/docs/pricing | Reasoning model. |
-| OpenAI | gpt-5.6-luna | Input $1/MTok (1e-6), Cached input $0.1/MTok (0.1e-6), Output $6/MTok (6e-6) | Yes | Large Context (>272K tokens): input $2/MTok, cached $0.2/MTok, output $9/MTok | Yes | None | https://developers.openai.com/api/docs/pricing | Reasoning model. |
-| OpenAI | gpt-5.5-2026-04-23 (also matches gpt-5.5) | Input $5/MTok (5e-6), Cached input $0.5/MTok (0.5e-6), Output $30/MTok (30e-6) | Yes | No large-context tier in file; page mentions long context with doubled rates but threshold not confirmed this run | No | None | https://developers.openai.com/api/docs/pricing | Reasoning model. Single pricing entry covers both gpt-5.5 and gpt-5.5-2026-04-23 via matchPattern. |
-| OpenAI | gpt-5.5-pro-2026-04-23 (also matches gpt-5.5-pro) | Input $30/MTok (30e-6), Output $180/MTok (180e-6); no cache | Yes | No tiering in file | Not applicable | None | https://developers.openai.com/api/docs/pricing | Reasoning model; no cached input pricing. |
-| OpenAI | gpt-5.4 | Input $2.5/MTok (2.5e-6), Cached input $0.25/MTok (0.25e-6), Output $15/MTok (15e-6) | Yes | No large-context tier in file; page mentions long context but threshold not confirmed | No | None | https://developers.openai.com/api/docs/pricing | Reasoning model. |
-| OpenAI | gpt-5.4-2026-03-05 | Input $2.5/MTok, Cached $0.25/MTok, Output $15/MTok | Yes | No tiering | Not applicable | None | https://developers.openai.com/api/docs/pricing | Dated snapshot for gpt-5.4. |
-| OpenAI | gpt-5.4-pro | Input $30/MTok (30e-6), Output $180/MTok (180e-6); no cache | Yes | No tiering in file | Not applicable | None | https://developers.openai.com/api/docs/pricing | Reasoning model; no cached input pricing. |
-| OpenAI | gpt-5.4-mini | Input $0.75/MTok (0.75e-6), Cached $0.075/MTok (0.075e-6), Output $4.5/MTok (4.5e-6) | Yes | No tiering | Not applicable | None | https://developers.openai.com/api/docs/pricing | Non-reasoning model. |
-| OpenAI | gpt-5.4-nano | Input $0.2/MTok (0.2e-6), Cached $0.02/MTok (0.02e-6), Output $1.25/MTok (1.25e-6) | Yes | No tiering | Not applicable | None | https://developers.openai.com/api/docs/pricing | Non-reasoning model. |
-| OpenAI | gpt-5-chat-latest | Input $1.25/MTok (1.25e-6), Cached input $0.125/MTok (1.25e-7), Output $10/MTok (10e-6) | Yes | No provider tiering | Not applicable | None | https://developers.openai.com/api/docs/models/gpt-5-chat-latest | Confirmed via specific model page (July 2026 audit). Prior WebFetch artifact from pricing overview page incorrectly suggested "$5/$30" — that was gpt-5.6-sol pricing. File prices are correct. |
-| OpenAI | gpt-5.3-codex | Not in pricing file; pricing page shows ~$1.75/$14/MTok | No | Unknown | Not applicable | Unresolved | https://developers.openai.com/api/docs/models/all | Confirmed in OpenAI models list but absent from selectable models and pricing file. Matches gpt-5.2 prices. Appears to be a coding-specific variant; not adding without selectable-model registration and official pricing page confirmation. |
-| Google | gemini-2.5-flash | Input $0.30/MTok (3e-7), Audio input $1/MTok (1e-6), Output $2.5/MTok (2.5e-6), Cache read $0.03/MTok (3e-8) | Yes | No large-context tier; single tier confirmed | Yes | None | https://ai.google.dev/pricing | Cache read = 10% of standard input ($0.03/$0.30). Confirmed. |
-| Google | gemini-2.5-flash-lite | Input $0.10/MTok (1e-7), Audio input $0.30/MTok (3e-7), Output $0.40/MTok (4e-7), Cache read $0.01/MTok (1e-8) | Yes | No large-context tier | Yes | None | https://ai.google.dev/pricing | Cache read = 10% of input. Confirmed. |
-| Google | gemini-2.5-pro | Input $1.25/MTok (1.25e-6) ≤200K, Output $10/MTok (10e-6) ≤200K; Cache read $0.125/MTok (0.125e-6) | Yes | Large Context (>200K): input $2.5/MTok (2.5e-6), output $15/MTok (15e-6), cache read $0.25/MTok | Yes | None | https://ai.google.dev/pricing | Two tiers confirmed. Cache = 10% of input at each tier. |
-| Google | gemini-3.5-flash | Input $1.5/MTok (1.5e-6), Output $9/MTok (9e-6), Cache read $0.15/MTok (0.15e-6) | Yes | No large-context tier | Yes | None | https://ai.google.dev/pricing | Cache = 10% of input. Confirmed on AI Studio page. |
-| Google | gemini-3.1-flash-lite | Input $0.25/MTok (0.25e-6), Audio $0.50/MTok (0.5e-6), Output $1.5/MTok (1.5e-6), Cache read $0.025/MTok (0.025e-6) | Yes | No large-context tier | Yes | None | https://ai.google.dev/pricing | Cache = 10% of text input. Confirmed on AI Studio page. |
-| Google | gemini-3.1-flash-lite-preview | Input $0.25/MTok, Output $1.5/MTok (same as GA) | No | No large-context tier | Not applicable | None | https://ai.google.dev/pricing | Preview variant; same prices as GA version in file; not separately listed on official page. |
-| Google | gemini-3.1-pro-preview | Input $2/MTok (2e-6) ≤200K, Output $12/MTok (12e-6) ≤200K; Large Context >200K: input $4/MTok (4e-6), output $18/MTok (18e-6) | Yes | Large Context (>200K) at 2× input / 1.5× output confirmed | Yes | None | https://ai.google.dev/pricing | Two tiers confirmed on AI Studio page. |
-| Google | gemini-3-flash-preview | Input $0.5/MTok (0.5e-6), Audio $1/MTok, Output $3/MTok (3e-6), Cache read $0.05/MTok (0.05e-6) | Yes | No large-context tier | Yes | None | https://ai.google.dev/pricing | Confirmed on AI Studio page. |
-| Google | gemini-3-pro-preview | Input $2/MTok (2e-6) ≤200K, $4/MTok >200K; Output $12/MTok ≤200K, $18/MTok >200K | No | Large Context (>200K) set in file | Not applicable | None | https://ai.google.dev/pricing | Not listed on current AI Studio pricing page; existing prices retained per reference notes. Do not update without explicit official evidence. |
-| Google | gemini-2.0-flash | Input $0.10/MTok (1e-7), Output $0.40/MTok (4e-7) in file | No | No tiering | Not applicable | None | https://ai.google.dev/pricing | Not listed on current AI Studio pricing page per June 2026 reference note. Existing prices retained. |
-| Google | gemini-2.0-flash-001 | Same as gemini-2.0-flash | No | No tiering | Not applicable | None | https://ai.google.dev/pricing | Not listed on current AI Studio pricing page. Existing prices retained. |
+Every other checked price and tier re-confirmed unchanged against official
+sources fetched this run. OpenAI's deprecations page re-confirmed the same
+upcoming batches already tracked (2027-01-14 GPT-4o/4.1 series, 2027-04-01
+gpt-5.3-codex/gpt-5.4-nano/gpt-5.1 batch) and surfaced no new batch or new
+flagship model. Anthropic's pricing and deprecations pages re-confirmed the
+full active Claude lineup unchanged, including the Claude Sonnet 5 standard
+pricing footnote (the September 2026 increase stays cancelled) and the
+Fast-mode/cache-hit-multiplier exceptions, with no new dated retirement beyond
+`claude-opus-4-5-20251101` (2027-01-22, not yet due). Gemini's pricing page
+re-confirmed `gemini-3.8-flash`/`gemini-3.6-flash` introductory pricing
+($0.75/$3.75) stepping up to $1.50/$7.50 on 2027-01-01 (not yet due) and
+surfaced no new Gemini generation. `gemini-2.5-pro` and `gemini-2.5-flash`
+pricing could not be re-confirmed this run — the Paid-tier pricing page
+returned no row for either (consistent with the known access-restriction
+notice for existing users only) — so their existing entries are left
+unchanged with price confirmation `No`. TypeSafe Jev is unchanged at 1.14.0
+with no newer version announced. AWS Bedrock and Vertex AI numeric pricing
+still could not be re-confirmed (known blockers).
 
-## Unresolved findings from 2026-07-13 audit (updated 2026-07-18)
-
-1. **gpt-5.3-codex** — OpenAI model list confirms this model exists and is described as "most agentic coding model". The pricing page summary attributes $1.75/$14 MTok to it, matching gpt-5.2 prices. Not in the selectable models list (`openAIModels` in types.ts) and appears to be a coding-specific variant, not a general chat model. Do not add to pricing file until it appears in the selectable models list or explicit official pricing page evidence is available.
-
-2. **gpt-5.5 / gpt-5.4 large-context tiers** — The OpenAI pricing page mentions these models "offer extended context with doubled input/output rates" but this audit could not confirm the exact tier threshold (possibly 200K like other models). No Large Context tiers exist in the file for these models. Future audits should verify whether a 200K-threshold Large Context tier should be added.
-
-3. **claude-sonnet-4-5-20250929 Large Context tier** — The file has a Large Context (>200K) tier for this model. The official Anthropic page does not explicitly publish per-tier pricing for this model separately. The tier was set when the model was first added. Future audits should verify whether Anthropic publishes explicit tier pricing.
+| Provider  | Model                      | Change  | Comments                                                                      |
+| --------- | --------------------------- | ------- | ------------------------------------------------------------------------------ |
+| OpenAI    | gpt-6.3-astra               | none    | Confirmed unchanged: $8/$0.40(cache read)/$40 Standard; Large Context 2x/2x/1.5x; Fast mode 2x Standard at either context length; cache writes 1.25x (30m)/2.5x (12h) input; no Ultrafast or Flex tier. |
+| OpenAI    | gpt-6.2-astra               | none    | Confirmed unchanged: $8/$0.40/$40 Standard; Large Context 2x/2x/1.5x; Ultrafast 3x promo through 2027-02-28 then 6x; no Flex tier. |
+| OpenAI    | gpt-6.2-sol                 | none    | Confirmed unchanged: $2/$0.10/$10.                                            |
+| OpenAI    | gpt-6-astra                 | none    | Confirmed unchanged: $10/$1(cache)/$50, Large Context 2x/2x/1.5x; Ultrafast/Fast/Flex tiers unchanged. |
+| OpenAI    | gpt-6-sol                   | none    | Confirmed unchanged: $2/$0.20/$10.                                            |
+| OpenAI    | gpt-6.1-sol                 | none    | Confirmed unchanged: $2/$0.10/$10; Ultrafast $12/$0.60/$60.                   |
+| OpenAI    | gpt-6.1-terra               | none    | Confirmed unchanged: $1/$0.05/$5.                                             |
+| OpenAI    | gpt-6-luna                  | none    | Confirmed unchanged: $0.10/$0.01/$0.50.                                       |
+| OpenAI    | gpt-6-cyber                 | none    | Confirmed unchanged: Standard $20/$2(cache)/$100, cache writes $25(30m)/$50(12h); Large Context $40/$4/$150, cache writes $50(30m)/$100(12h). |
+| OpenAI    | gpt-5.6-sol                 | none    | Confirmed unchanged: $5/$0.50/$30 (post-promo price).                         |
+| OpenAI    | gpt-5.6-terra               | none    | Confirmed unchanged: $2/$0.20/$12.                                            |
+| OpenAI    | gpt-5.6-luna                | none    | Confirmed unchanged: $0.20/$0.02/$1.20.                                       |
+| OpenAI    | gpt-5.6-cyber               | none    | Confirmed unchanged: Standard $12.50/$1.25(cache)/$75, cache writes $15.625(30m)/$31.25(12h). |
+| OpenAI    | gpt-5.5                     | none    | Confirmed unchanged: $5/$0.50/$30.                                            |
+| OpenAI    | gpt-5.4                     | none    | Confirmed unchanged: $2.50/$0.25/$15.                                         |
+| OpenAI    | gpt-5.4-mini                | none    | Confirmed unchanged: $0.75/$0.075/$4.50.                                      |
+| OpenAI    | gpt-5.4-nano                | none    | Confirmed unchanged: $0.20/$0.02/$1.25.                                       |
+| OpenAI    | gpt-5.2                     | none    | Confirmed unchanged: $1.75/$0.175/$14.                                        |
+| OpenAI    | gpt-5.1                     | none    | Confirmed unchanged: $1.25/$0.125/$10.                                        |
+| OpenAI    | gpt-4.1                     | none    | Confirmed unchanged: $2/$0.50/$8.                                             |
+| OpenAI    | gpt-4.1-mini                | none    | Confirmed unchanged: $0.40/$0.10/$1.60.                                       |
+| OpenAI    | gpt-4o                      | none    | Confirmed unchanged: $2.50/$1.25/$10.                                         |
+| OpenAI    | gpt-4o-mini                 | none    | Confirmed unchanged: $0.15/$0.075/$0.60.                                      |
+| Anthropic | claude-opus-5-5             | none    | Confirmed unchanged: $4/$20, cache read $0.20 (0.05x); Fast mode $8/$40.      |
+| Anthropic | claude-opus-5               | none    | Confirmed unchanged: $5/$25, cache read $0.50; Fast mode $10/$50 (research preview). |
+| Anthropic | claude-opus-4-8             | none    | Confirmed unchanged: $5/$25, cache read $0.50; no Fast mode tier.             |
+| Anthropic | claude-opus-4-7             | none    | Confirmed unchanged: $5/$25, cache read $0.50; no Fast mode tier.             |
+| Anthropic | claude-opus-4-6             | none    | Confirmed unchanged: $5/$25, cache read $0.50; no Fast mode tier.             |
+| Anthropic | claude-opus-4-5-20251101    | none    | Confirmed unchanged: $5/$25, cache read $0.50; still Deprecated, retires 2027-01-22 (not yet due). |
+| Anthropic | claude-fable-5-2            | none    | Confirmed unchanged: $8/$40, cache read $0.20 (0.025x), 5m $10, 1h $16.       |
+| Anthropic | claude-mythos-5-2           | none    | Confirmed unchanged: same rates as Fable 5.2; Fast mode $16/$80.              |
+| Anthropic | claude-fable-5-1            | none    | Confirmed unchanged: $10/$50, cache read $0.25 (0.025x), 5m $12.50, 1h $20.   |
+| Anthropic | claude-mythos-5-1           | none    | Confirmed unchanged: same rates as Fable 5.1.                                |
+| Anthropic | claude-fable-5              | none    | Confirmed unchanged: $10/$50, cache read $1 (standard 0.1x), 5m $12.50, 1h $20. |
+| Anthropic | claude-mythos-5             | none    | Confirmed unchanged: same rates as Fable 5.                                  |
+| Anthropic | claude-sonnet-5-5           | none    | Confirmed unchanged: $2/$10, cache read $0.10 (0.05x).                        |
+| Anthropic | claude-sonnet-5             | none    | Confirmed unchanged: $2/$10 standard (cancelled Sep 2026 increase is now permanent per the pricing page footnote). |
+| Anthropic | claude-sonnet-4-6           | none    | Confirmed unchanged: $3/$15, cache read $0.30.                                |
+| Anthropic | claude-haiku-5-5            | none    | Confirmed unchanged: <=100K $0.10/$0.50; >100K $0.50/$2.50 (5x tier).         |
+| Anthropic | claude-haiku-4-5-20251001   | none    | Confirmed unchanged: $1/$5, cache read $0.10. Still only a "not sooner than Oct 15, 2026" floor, no dated retirement. |
+| Google    | gemini-4-carbon             | none    | Confirmed unchanged: $4/$20/$0.20(cache read, 5%) Standard; Priority 1.8x ($7.20/$36/$0.36); grounding $14/1K. |
+| Google    | gemini-4-neon               | none    | Confirmed unchanged: $3/$15/$0.15 Standard; Priority 1.8x; grounding $14/1K.  |
+| Google    | gemini-4-hydrogen           | none    | Confirmed unchanged: $1.50/$7.50/$0.075 Standard; Priority 1.8x; grounding $14/1K. |
+| Google    | gemini-4-argon              | removed | Google AI Studio discontinuation effective 2026-12-15 (models page); price unchanged ($4/$20/$0.20, matches `gemini-4-carbon`). Removed from `googleAIStudioModels`; pricing entry kept; still in `vertexAIModels` pending Vertex lifecycle confirmation. |
+| Google    | gemini-3.8-flash            | none    | Confirmed unchanged: $0.75/$3.75 introductory through 2026-12-31, steps to $1.50/$7.50 on 2027-01-01 (not yet due). |
+| Google    | gemini-3.6-flash            | none    | Confirmed unchanged: same introductory schedule as gemini-3.8-flash.          |
+| Google    | gemini-3.5-flash-lite       | none    | Confirmed unchanged: $0.30/$2.50/$0.03(cache read).                           |
+| Google    | gemini-3.1-pro-preview      | none    | Confirmed unchanged: <=200K $2/$12/$0.20; >200K $4/$18/$0.40.                 |
+| Google    | gemini-3.1-flash-lite       | none    | Confirmed unchanged: $0.25(text/image)/$0.50(audio) input, $1.50 output, cache read $0.025/$0.05. |
+| Google    | gemini-3-flash-preview      | none    | Confirmed unchanged: $0.50(text/image)/$1.00(audio) input, $3 output, cache read $0.05/$0.10. |
+| Google    | gemini-2.5-flash-lite       | none    | Confirmed unchanged: $0.10(text/image)/$0.30(audio) input, $0.40 output, cache read $0.01/$0.03, grounding $35/1K. |
+| Google    | gemini-2.5-pro              | none    | Not re-confirmed: Paid-tier pricing page returned no row this run (access-restricted to existing users). Existing entry ($1.25/$10 Standard, $2.50/$15 Large Context) left unchanged. |
+| Google    | gemini-2.5-flash            | none    | Not re-confirmed: same access-restriction gap as gemini-2.5-pro. Existing entry ($0.30/$2.50) left unchanged. |
+| TypeSafe  | jev                          | none    | Confirmed unchanged: $0.042/MTok input (4.2e-8/token), output free; no version beyond 1.14.0 announced. |

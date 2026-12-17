@@ -1,139 +1,93 @@
-import type { NextApiRequest, NextApiResponse } from "next";
+import { z } from "zod";
 
-import { getPromptForApi } from "@/src/features/prompts/server/prompt-api-service";
-import { deletePrompt } from "@/src/features/prompts/server/actions/deletePrompt";
+import {
+  deletePromptForApi,
+  getPromptForApi,
+} from "@/src/features/prompts/server/prompt-api-service";
 import { withMiddlewares } from "@/src/features/public-api/server/withMiddlewares";
-import { authorizePromptRequestOrThrow } from "../utils/authorizePromptRequest";
+import { createAuthedProjectAPIRoute } from "@/src/features/public-api/server/createAuthedProjectAPIRoute";
 import {
   GetPromptByNameSchema,
   LangfuseNotFoundError,
   PRODUCTION_LABEL,
 } from "@langfuse/shared";
-import { RateLimitService } from "@/src/features/public-api/server/RateLimitService";
-import { auditLog } from "@/src/features/audit-logs/auditLog";
-import { prisma } from "@langfuse/shared/src/db";
 
-const getPromptNameHandler = async (
-  req: NextApiRequest,
-  res: NextApiResponse,
-) => {
-  const authCheck = await authorizePromptRequestOrThrow(req);
-
-  const rateLimitCheck = await RateLimitService.getInstance().rateLimitRequest(
-    authCheck.scope,
-    "prompts",
-  );
-
-  if (rateLimitCheck?.isRateLimited()) {
-    return rateLimitCheck.sendRestResponseIfLimited(res);
-  }
-
-  const { promptName, version, label, resolve } = GetPromptByNameSchema.parse(
-    req.query,
-  );
-  
-  
-  let decodedPromptName = promptName;
-  try {
-    let decoded = decodeURIComponent(decodedPromptName);
-    while (decoded !== decodedPromptName) {
-      decodedPromptName = decoded;
-      decoded = decodeURIComponent(decodedPromptName);
+// Edventures patch: the proxy in front of Langfuse can leave a folder prompt
+// name (`folder/name`) percent-encoded once or twice (%2F, %252F). Decode
+// until it is stable (at most 3 rounds) so nested prompt names resolve.
+const decodePromptName = (name: string): string => {
+  let current = name;
+  for (let i = 0; i < 3; i++) {
+    try {
+      const decoded = decodeURIComponent(current);
+      if (decoded === current) break;
+      current = decoded;
+    } catch {
+      break;
     }
-  } catch {
-    // silently ignore decode errors
   }
-
-  const prompt = await getPromptForApi({
-    promptName: decodedPromptName,
-    projectId: authCheck.scope.projectId,
-    version,
-    label,
-    resolve,
-  });
-
-  if (!prompt) {
-    let errorMessage = `Prompt not found: '${decodedPromptName}'`;
-
-    if (version) {
-      errorMessage += ` with version ${version}`;
-    } else {
-      errorMessage += ` with label '${label ?? PRODUCTION_LABEL}'`;
-    }
-
-    throw new LangfuseNotFoundError(errorMessage);
-  }
-
-  res.status(200).json({
-    ...prompt,
-    isActive: prompt.labels.includes(PRODUCTION_LABEL),
-  });
-};
-
-const deletePromptNameHandler = async (
-  req: NextApiRequest,
-  res: NextApiResponse,
-) => {
-  const authCheck = await authorizePromptRequestOrThrow(req);
-
-  const rateLimitCheck = await RateLimitService.getInstance().rateLimitRequest(
-    authCheck.scope,
-    "prompts",
-  );
-
-  if (rateLimitCheck?.isRateLimited()) {
-    return rateLimitCheck.sendRestResponseIfLimited(res);
-  }
-
-  const { promptName, version, label } = GetPromptByNameSchema.parse(req.query);
-
-  let decodedPromptName = promptName;
-  try {
-    let decoded = decodeURIComponent(decodedPromptName);
-    while (decoded !== decodedPromptName) {
-      decodedPromptName = decoded;
-      decoded = decodeURIComponent(decodedPromptName);
-    }
-  } catch {
-    // silently ignore decode errors
-  }
-
-  // Fetch prompts for audit logging
-  const where = {
-    projectId: authCheck.scope.projectId,
-    name: decodedPromptName,
-    ...(version ? { version } : {}),
-    ...(label ? { labels: { has: label } } : {}),
-  };
-
-  const prompts = await prisma.prompt.findMany({ where });
-
-  // Audit log before deletion
-  for (const prompt of prompts) {
-    await auditLog({
-      action: "delete",
-      resourceType: "prompt",
-      resourceId: prompt.id,
-      projectId: authCheck.scope.projectId,
-      orgId: authCheck.scope.orgId,
-      apiKeyId: authCheck.scope.apiKeyId,
-      before: prompt,
-    });
-  }
-
-  // Delete prompt versions
-  await deletePrompt({
-    promptName: decodedPromptName,
-    projectId: authCheck.scope.projectId,
-    version,
-    label,
-    promptVersions: prompts,
-  });
-
-  res.status(204).end();
+  return current;
 };
 
 export const promptNameHandler = withMiddlewares({
-  GET: getPromptNameHandler,
-  DELETE: deletePromptNameHandler,
+  GET: createAuthedProjectAPIRoute({
+    name: "Get Prompt",
+    action: "prompts:read",
+    querySchema: GetPromptByNameSchema,
+    responseSchema: z.any(),
+    allowInAppAgentKey: true,
+    isAdminApiKeyAuthAllowed: false,
+    rateLimitResource: "prompts",
+    fn: async ({ query, auth }) => {
+      const { version, label, resolve } = query;
+      const promptName = decodePromptName(query.promptName);
+
+      const prompt = await getPromptForApi({
+        promptName,
+        projectId: auth.scope.projectId,
+        version,
+        label,
+        resolve,
+      });
+
+      if (!prompt) {
+        let errorMessage = `Prompt not found: '${promptName}'`;
+
+        if (version) {
+          errorMessage += ` with version ${version}`;
+        } else {
+          errorMessage += ` with label '${label ?? PRODUCTION_LABEL}'`;
+        }
+
+        throw new LangfuseNotFoundError(errorMessage);
+      }
+
+      return {
+        ...prompt,
+        isActive: prompt.labels.includes(PRODUCTION_LABEL),
+      };
+    },
+  }),
+  DELETE: createAuthedProjectAPIRoute({
+    name: "Delete Prompt",
+    action: "prompts:CUD",
+    querySchema: GetPromptByNameSchema,
+    responseSchema: z.void(),
+    successStatusCode: 204,
+    allowInAppAgentKey: true,
+    isAdminApiKeyAuthAllowed: false,
+    rateLimitResource: "prompts",
+    fn: async ({ query, auth, ctx }) => {
+      const { version, label } = query;
+      const promptName = decodePromptName(query.promptName);
+
+      await deletePromptForApi({
+        context: auth.scope,
+        promptName,
+        version,
+        label,
+        ctx,
+      });
+    },
+  }),
 });

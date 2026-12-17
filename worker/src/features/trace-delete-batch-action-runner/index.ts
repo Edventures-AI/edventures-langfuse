@@ -9,7 +9,6 @@ import {
   logger,
   recordGauge,
   recordIncrement,
-  traceException,
 } from "@langfuse/shared/src/server";
 import { env } from "../../env";
 import { PeriodicExclusiveRunner } from "../../utils/PeriodicExclusiveRunner";
@@ -17,7 +16,7 @@ import { processTraceDeleteBatchAction } from "../batchAction/processTraceDelete
 
 const METRIC_PREFIX = "langfuse.trace_delete_batch_action_runner";
 
-export const TRACE_DELETE_BATCH_ACTION_RUNNER_LOCK_KEY =
+const TRACE_DELETE_BATCH_ACTION_RUNNER_LOCK_KEY =
   "langfuse:trace-delete-batch-action-runner";
 
 const ACTIVE_BATCH_ACTION_STATUSES = [
@@ -34,6 +33,7 @@ const ACTIVE_TRACE_DELETE_BATCH_ACTION_WHERE = {
 type ActiveTraceDeleteBatchAction = {
   id: string;
   projectId: string;
+  userId: string;
   status: string;
   processedCount: number | null;
   failedCount: number | null;
@@ -70,6 +70,7 @@ export class TraceDeleteBatchActionRunner extends PeriodicExclusiveRunner {
 
     super({
       name: "TraceDeleteBatchActionRunner",
+      metricName: "trace_delete_batch_action_runner",
       lockKey: TRACE_DELETE_BATCH_ACTION_RUNNER_LOCK_KEY,
       lockTtlSeconds,
       onUnavailable: "fail",
@@ -109,7 +110,6 @@ export class TraceDeleteBatchActionRunner extends PeriodicExclusiveRunner {
           logger.error(`${this.instanceName}: Failed to query active actions`, {
             error,
           });
-          traceException(error);
           recordIncrement(`${METRIC_PREFIX}.query_failures`, 1);
           throw error;
         }
@@ -138,6 +138,7 @@ export class TraceDeleteBatchActionRunner extends PeriodicExclusiveRunner {
         logger.info(`${this.instanceName}: Processing trace delete action`, {
           batchActionId: batchAction.id,
           projectId: batchAction.projectId,
+          userId: batchAction.userId,
           status: batchAction.status,
           source,
           activeActionCount,
@@ -148,6 +149,7 @@ export class TraceDeleteBatchActionRunner extends PeriodicExclusiveRunner {
 
         const result = await processTraceDeleteBatchAction({
           batchActionId: batchAction.id,
+          projectId: batchAction.projectId,
           batchSize: this.batchSize,
           maxBatchesPerRun: this.maxBatchesPerRun,
           canCommitProgress: () => this.lock.isHeldByCurrentProcess(),
@@ -196,6 +198,7 @@ export class TraceDeleteBatchActionRunner extends PeriodicExclusiveRunner {
         select: {
           id: true,
           projectId: true,
+          userId: true,
           status: true,
           processedCount: true,
           failedCount: true,
