@@ -8,4 +8,4 @@ Everything Edventures-specific that is not a patch to Langfuse's own code lives 
 
 Branches: `main` mirrors `langfuse/langfuse` exactly (never commit there). `prod` is upstream's latest release tag merged in, plus this folder and nothing else: no Langfuse code is patched. Folder prompt names (`anna/general/general-coach`) work on stock Langfuse because the SDK sends the slash as `%2F`; the old `[subPromptName]` patch was removed on 2026-12-17 after a test showed stock 3.227.1 resolves names of every depth.
 
-Upgrade: `git fetch upstream --tags`, merge the new tag into `prod`, resolve, push. Moving from Langfuse 3 to 4 needs its own plan (database migrations); set `LANGFUSE_IMAGE_TAG` only then.
+Upgrade: `git fetch upstream --tags`, merge the new release tag into `prod`, set the same version as the `LANGFUSE_IMAGE_TAG` default in `docker-compose.yml`, push, then `git pull` and run `deploy_langfuse.sh` on the server. Read the release notes first; take a `pg_dump` and a ClickHouse volume backup before any upgrade that runs migrations.

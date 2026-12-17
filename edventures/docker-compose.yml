@@ -2,7 +2,7 @@
 # Run from this folder; deploy_langfuse.sh does that. The project name is
 # pinned so the existing volumes (edventures-langfuse_langfuse_*) are kept:
 # never rename it, or Docker creates new, empty volumes.
-# Image version: LANGFUSE_IMAGE_TAG (3 = current major, 4 = after the v4 upgrade is planned).
+# Image version: LANGFUSE_IMAGE_TAG, default an exact release (no floating major). ClickHouse is pinned too.
 name: edventures-langfuse
 
 # Make sure to update the credential placeholders with your own secrets.
@@ -12,7 +12,7 @@ name: edventures-langfuse
 # External connections from other machines will not be able to reach these services directly.
 services:
   langfuse-worker:
-    image: docker.io/langfuse/langfuse-worker:${LANGFUSE_IMAGE_TAG:-3}
+    image: docker.io/langfuse/langfuse-worker:${LANGFUSE_IMAGE_TAG:-4.99.0}
     container_name: edventures-langfuse-worker
     restart: always
     depends_on: &langfuse-depends-on
@@ -89,7 +89,7 @@ services:
       SMTP_CONNECTION_URL: ${SMTP_CONNECTION_URL:-}
 
   langfuse-web:
-    image: docker.io/langfuse/langfuse:${LANGFUSE_IMAGE_TAG:-3}
+    image: docker.io/langfuse/langfuse:${LANGFUSE_IMAGE_TAG:-4.99.0}
     container_name: edventures-langfuse-web
     restart: always
     depends_on: *langfuse-depends-on
@@ -123,7 +123,7 @@ services:
       LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD:-}
 
   clickhouse:
-    image: docker.io/clickhouse/clickhouse-server
+    image: docker.io/clickhouse/clickhouse-server:26.6.2.81
     container_name: edventures-langfuse-clickhouse
     restart: always
     logging:
