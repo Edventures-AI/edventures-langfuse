@@ -12,23 +12,6 @@ import {
   PRODUCTION_LABEL,
 } from "@langfuse/shared";
 
-// Edventures patch: the proxy in front of Langfuse can leave a folder prompt
-// name (`folder/name`) percent-encoded once or twice (%2F, %252F). Decode
-// until it is stable (at most 3 rounds) so nested prompt names resolve.
-const decodePromptName = (name: string): string => {
-  let current = name;
-  for (let i = 0; i < 3; i++) {
-    try {
-      const decoded = decodeURIComponent(current);
-      if (decoded === current) break;
-      current = decoded;
-    } catch {
-      break;
-    }
-  }
-  return current;
-};
-
 export const promptNameHandler = withMiddlewares({
   GET: createAuthedProjectAPIRoute({
     name: "Get Prompt",
@@ -39,8 +22,7 @@ export const promptNameHandler = withMiddlewares({
     isAdminApiKeyAuthAllowed: false,
     rateLimitResource: "prompts",
     fn: async ({ query, auth }) => {
-      const { version, label, resolve } = query;
-      const promptName = decodePromptName(query.promptName);
+      const { promptName, version, label, resolve } = query;
 
       const prompt = await getPromptForApi({
         promptName,
@@ -78,8 +60,7 @@ export const promptNameHandler = withMiddlewares({
     isAdminApiKeyAuthAllowed: false,
     rateLimitResource: "prompts",
     fn: async ({ query, auth, ctx }) => {
-      const { version, label } = query;
-      const promptName = decodePromptName(query.promptName);
+      const { promptName, version, label } = query;
 
       await deletePromptForApi({
         context: auth.scope,
