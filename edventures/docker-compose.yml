@@ -12,7 +12,7 @@ name: edventures-langfuse
 # External connections from other machines will not be able to reach these services directly.
 services:
   langfuse-worker:
-    image: docker.io/langfuse/langfuse-worker:${LANGFUSE_IMAGE_TAG:-4.99.0}
+    image: docker.io/langfuse/langfuse-worker:${LANGFUSE_IMAGE_TAG:-4.101.0}
     container_name: edventures-langfuse-worker
     restart: always
     depends_on: &langfuse-depends-on
@@ -92,7 +92,7 @@ services:
       LANGFUSE_BACKGROUND_MIGRATION_V4_DROP_PID_TID_SORTING_TABLES: ${LANGFUSE_BACKGROUND_MIGRATION_V4_DROP_PID_TID_SORTING_TABLES:-true}
 
   langfuse-web:
-    image: docker.io/langfuse/langfuse:${LANGFUSE_IMAGE_TAG:-4.99.0}
+    image: docker.io/langfuse/langfuse:${LANGFUSE_IMAGE_TAG:-4.101.0}
     container_name: edventures-langfuse-web
     restart: always
     depends_on: *langfuse-depends-on
@@ -126,7 +126,7 @@ services:
       LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD:-}
 
   clickhouse:
-    image: docker.io/clickhouse/clickhouse-server:26.6.2.81
+    image: docker.io/clickhouse/clickhouse-server:26.6.8.7
     container_name: edventures-langfuse-clickhouse
     restart: always
     logging:
